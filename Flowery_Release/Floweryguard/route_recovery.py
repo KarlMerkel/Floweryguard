@@ -1,14 +1,18 @@
 """Ограниченные TLS-пробы резервных маршрутов без повторения запросов клиента."""
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from dataclasses import dataclass
 import ipaddress
 import logging
 import socket
 import ssl
 import threading
 import time
+import uuid
+from typing import Optional
 
 from .strategy import StrategyExecutor
+from .route_evidence import Observation, RouteKey
 
 
 # Резервные кандидаты CDN, не принудительные маршруты. Каждый требует проверки
@@ -16,26 +20,46 @@ from .strategy import StrategyExecutor
 CDN_RECOVERY_CANDIDATES = ('8.6.112.0', '8.47.69.0')
 
 
-def verify_tls_route(host, port, ip, strategy, timeout):
-    """Проверяет доверенную цепочку и имя. Не делает HTTP-запросов и не обучает селектор."""
+@dataclass(frozen=True)
+class TlsProbeResult:
+    outcome: str
+    stage: str
+    elapsed: float
+    error_code: Optional[int] = None
+
+    @property
+    def verified(self):
+        return self.outcome == 'tls_verified'
+
+
+def probe_tls_route(host, port, ip, strategy, timeout):
+    """Проверяет сертификат и сохраняет причину отказа, не делая HTTP-запросов."""
+    started = time.monotonic()
+    stage = 'input'
+
+    def result(outcome, error_code=None):
+        return TlsProbeResult(outcome, stage, time.monotonic() - started, error_code)
+
     try:
         address = ipaddress.ip_address(ip)
         if not address.is_global or port != 443 or timeout <= 0:
-            return False
+            return result('tcp_error')
         execute = getattr(StrategyExecutor, strategy, None)
         if execute is None:
-            return False
+            return result('tls_error')
         deadline = time.monotonic() + timeout
         context = ssl.create_default_context()
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = context.wrap_bio(incoming, outgoing, server_hostname=host)
+        stage = 'tcp'
         with socket.create_connection((ip, port), timeout=timeout) as sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            stage = 'tls'
             first = True
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return False
+                    return result('tls_timeout')
                 sock.settimeout(remaining)
                 complete = False
                 try:
@@ -51,24 +75,35 @@ def verify_tls_route(host, port, ip, strategy, timeout):
                     else:
                         sock.sendall(data)
                 if complete:
-                    return True
+                    return result('tls_verified')
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return False
+                    return result('tls_timeout')
                 sock.settimeout(remaining)
                 data = sock.recv(65536)
                 if not data:
-                    return False
+                    return result('tls_error')
                 incoming.write(data)
-    except (OSError, ValueError):
-        return False
+    except ssl.SSLCertVerificationError as error:
+        return result('certificate_error', getattr(error, 'verify_code', None))
+    except (socket.timeout, TimeoutError):
+        return result('tls_timeout' if stage == 'tls' else 'tcp_error')
+    except (OSError, ValueError) as error:
+        return result('tcp_error' if stage in ('tcp', 'input') else 'tls_error',
+                      getattr(error, 'errno', None))
+
+
+def verify_tls_route(host, port, ip, strategy, timeout):
+    """Совместимый булев результат для проверок доступности TLS."""
+    return probe_tls_route(host, port, ip, strategy, timeout).verified
 
 
 class RecoveryRoutes:
     """Не более двух проб одновременно, без очереди сетевых задач и бессрочных результатов."""
 
-    def __init__(self, probe=verify_tls_route, clock=time.monotonic):
+    def __init__(self, probe=None, clock=time.monotonic, evidence=None):
         self._probe = probe
+        self._evidence = evidence
         self._clock = clock
         self._lock = threading.Lock()
         self._gate = threading.Lock()
@@ -78,6 +113,24 @@ class RecoveryRoutes:
         self._active = []
         self._states = OrderedDict()
         self._closed = False
+
+    def _run_probe(self, network, host, port, ip, strategy, timeout):
+        started = time.monotonic()
+        if self._probe is None:
+            result = probe_tls_route(host, port, ip, strategy, timeout)
+        else:
+            valid = self._probe(host, port, ip, strategy, timeout)
+            result = TlsProbeResult('tls_verified' if valid else 'tls_error',
+                                    'tls', time.monotonic() - started)
+        if self._evidence is not None and not self._closed:
+            self._evidence.record(Observation(
+                RouteKey(network, host, port, ip, strategy), uuid.uuid4().hex,
+                'probe', result.outcome, started, time.monotonic()))
+        logging.getLogger('Flowery.Recovery').debug(
+            '[TLS-проба] %s:%s IP=%s техника=%s стадия=%s результат=%s код=%s %.3f с; '
+            'полнота_HTTP=неизвестна', host, port, ip, strategy,
+            result.stage, result.outcome, result.error_code, result.elapsed)
+        return result.verified
 
     @staticmethod
     def _key(network, host, port):
@@ -148,7 +201,7 @@ class RecoveryRoutes:
                 chosen = [pairs[(state['cursor'] + i) % len(pairs)] for i in range(min(2, len(pairs)))]
                 state['cursor'] += len(chosen)
                 remaining = max(0, deadline - time.monotonic())
-                jobs = {self._pool.submit(self._probe, host, port, ip, strategy, remaining): (ip, strategy)
+                jobs = {self._pool.submit(self._run_probe, network, host, port, ip, strategy, remaining): (ip, strategy)
                         for ip, strategy in chosen}
                 self._active = list(jobs)
             pending = set(jobs)

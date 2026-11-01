@@ -739,7 +739,7 @@ class DPIBypassProxy:
         self.config = config
         self.route_health = RouteHealth()
         self.route_evidence = RouteEvidence()
-        self.route_recovery = RecoveryRoutes()
+        self.route_recovery = RecoveryRoutes(evidence=self.route_evidence)
         self.host = config.proxy_host
         self.port = config.proxy_port
         self.buffer_size = config.buffer_size
@@ -835,7 +835,7 @@ class DPIBypassProxy:
     def start(self) -> None:
         """Запускает слушающий сокет прокси сервера."""
         if getattr(self, 'route_recovery', None) is None:
-            self.route_recovery = RecoveryRoutes()
+            self.route_recovery = RecoveryRoutes(evidence=getattr(self, 'route_evidence', None))
         self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1276,6 +1276,16 @@ class DPIBypassProxy:
         pairs = [(ip, method) for method in methods for ip in candidates
                  if not is_bogon_or_sinkhole_ip(ip)
                  and method not in self.route_health.stalled_strategies(network, host, port, ip)]
+        evidence = getattr(self, 'route_evidence', None)
+        if evidence is not None and pairs:
+            routes = [RouteKey(network, host, port, ip, method) for ip, method in pairs]
+            suggested = evidence.rank(routes)[0]
+            summary = evidence.summary(suggested)
+            logger.debug(
+                '[Выбор по наблюдениям] %s:%s кандидатов=%s рекомендация=%s/%s '
+                'основание=%s попыток=%s режим=наблюдение; действующий порядок не изменён',
+                host, port, len(routes), suggested.ip, suggested.strategy,
+                summary.preference, summary.attempts)
         def stopped():
             return (not self.is_running
                     or network != getattr(self.strategy_engine, '_current_network', 'default')

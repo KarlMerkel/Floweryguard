@@ -102,3 +102,22 @@ class RouteEvidenceTests(unittest.TestCase):
                 self.event(start=start, stamp=stamp)
         with self.assertRaises(ValueError):
             self.event(received=-1)
+
+    def test_new_probe_does_not_overrule_client_truncation(self):
+        self.store.record(self.event(outcome='incomplete_record', stamp=2))
+        self.store.record(self.event('probe', 'tls_verified', start=3, stamp=5, source='probe'))
+        self.assertEqual(self.store.summary(self.route).preference, 'suspect')
+
+    def test_future_events_and_changed_attempt_origin_are_rejected(self):
+        self.assertFalse(self.store.record(self.event(stamp=11)))
+        self.store.record(self.event())
+        self.assertFalse(self.store.record(self.event(start=2, stamp=5)))
+        self.assertEqual(self.store.summary(self.route).attempts, 1)
+
+    def test_shared_store_handles_concurrent_connections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        store = RouteEvidence(clock=lambda: self.now, max_attempts=16)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            accepted = list(pool.map(lambda i: store.record(self.event(str(i))), range(8)))
+        self.assertTrue(all(accepted))
+        self.assertEqual(store.summary(self.route).attempts, 8)
