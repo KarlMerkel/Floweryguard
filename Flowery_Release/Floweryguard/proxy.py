@@ -21,7 +21,9 @@ import os
 import struct
 import queue
 import weakref
+import uuid
 from .route_health import RouteHealth
+from .route_evidence import RouteEvidence, RouteKey, Observation, classify_transfer
 from .route_recovery import RecoveryRoutes, CDN_RECOVERY_CANDIDATES
 from .tls_transport import relay_tls
 from .tls_parser import collect_client_hello, is_replayable_client_hello
@@ -736,6 +738,7 @@ class DPIBypassProxy:
     def __init__(self, config: Config):
         self.config = config
         self.route_health = RouteHealth()
+        self.route_evidence = RouteEvidence()
         self.route_recovery = RecoveryRoutes()
         self.host = config.proxy_host
         self.port = config.proxy_port
@@ -2539,16 +2542,30 @@ class DPIBypassProxy:
                 target_ip = None
         suspect_recorded = False
         started = time.monotonic()
+        evidence = getattr(self, 'route_evidence', None)
+        evidence_route = RouteKey(network, host, port, target_ip, strategy) if (
+            evidence is not None and host and target_ip and strategy) else None
+        attempt_id = uuid.uuid4().hex
+        delivered = {'tx': 0, 'rx': 0}
+
+        def observe(outcome):
+            if evidence_route is not None:
+                evidence.record(Observation(
+                    evidence_route, attempt_id, 'client', outcome, started, time.monotonic(),
+                    sent_bytes=delivered['tx'], received_bytes=delivered['rx']))
+
         logger.debug('[TLS-маршрут] %s:%s через %s, техника %s, сеть %s: начало передачи',
                      host, port, target_ip, strategy, network)
 
         def account(direction, count):
+            delivered[direction] += count
             if direction == 'rx':
                 self.bytes_rx += count
             else:
                 self.bytes_tx += count
 
         def record_progress():
+            observe('transfer_progress')
             self.route_health.record(network, host, port, target_ip, 'progress')
             self.route_health.record_strategy(network, host, port, target_ip, strategy, 'progress')
             # Старое соединение не должно обучать новую сеть после смены профиля.
@@ -2583,6 +2600,14 @@ class DPIBypassProxy:
                 self.buffer_size, account, record_progress, long_lived=long_lived,
                 on_suspect=record_suspect, initial_response=initial_response)
             outcome = progress.finish(reason, time.monotonic())
+            observed_outcome = classify_transfer(progress, reason)
+            observe(observed_outcome)
+            if evidence_route is not None:
+                summary = evidence.summary(evidence_route)
+                logger.debug(
+                    '[Наблюдение] попытка=%s %s:%s IP=%s техника=%s источник=client '
+                    'результат=%s рекомендация=%s полнота_HTTP=неизвестна режим=наблюдение',
+                    attempt_id, host, port, target_ip, strategy, observed_outcome, summary.preference)
             logger.debug(
                 '[TLS-маршрут] %s:%s через %s, техника %s: tx=%s rx=%s, %.2f с, %s, оценка %s; '
                 'начальный_ответ=%s частичная_TLS_запись=%s; полнота_HTTP=неизвестна',
