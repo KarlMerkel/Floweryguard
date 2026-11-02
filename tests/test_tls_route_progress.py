@@ -22,7 +22,7 @@ class TestTlsRouteProgress(unittest.TestCase):
         self.proxy.route_health = RouteHealth()
 
     def run_flow(self, size, end_time=16, host='surfshark.com', client_error=False, route_network=None,
-                 strategy='combo_tlsrec_tcpsplit', complete=False, initial=b''):
+                 strategy='combo_tlsrec_tcpsplit', complete=False, initial=b'', server_failure=False):
         client, upstream = MagicMock(spec=socket.socket), MagicMock(spec=socket.socket)
         ip = '104.18.120.10'
         _set_socket_meta(upstream, ip, 0.02)
@@ -41,7 +41,10 @@ class TestTlsRouteProgress(unittest.TestCase):
             response = response[len(initial):]
         client.recv.side_effect = [request, ConnectionResetError() if client_error else b'']
         upstream.recv.return_value = response
-        events = iter([(0, client), (1, upstream), (end_time, client), (end_time + 15, None)])
+        if server_failure:
+            upstream.recv.side_effect = [response, ConnectionResetError(10054, 'connection reset')]
+        events = iter([(0, client), (1, upstream),
+                       (end_time, upstream if server_failure else client), (end_time + 15, None)])
         now = [0]
         delivered = {client: [], upstream: []}
         for destination in (client, upstream):
@@ -101,6 +104,62 @@ class TestTlsRouteProgress(unittest.TestCase):
         self.assertEqual(self.run_flow(14000, host='gateway.discord.gg'), 'unknown')
         self.assertFalse(self.proxy.route_health.stalled_strategies('wifi', 'surfshark.com', 443, '104.18.120.10'))
         self.assertFalse(self.proxy.route_health.stalled_strategies('wifi', 'gateway.discord.gg', 443, '104.18.120.10'))
+
+    def test_gateway_truncated_by_server_is_not_exempt_from_recovery(self):
+        self.proxy.route_recovery = MagicMock()
+        self.assertEqual(self.run_flow(14000, host='gateway.discord.gg', server_failure=True), 'suspect')
+        self.proxy.route_recovery.reject.assert_called_once_with(
+            'wifi', 'gateway.discord.gg', 443, '104.18.120.10')
+        self.proxy.route_recovery.schedule.assert_called_once()
+        self.proxy.strategy_engine.record_success.assert_not_called()
+        self.proxy.strategy_engine.record_failure.assert_not_called()
+
+    def test_gateway_complete_record_error_remains_uncertain(self):
+        self.proxy.route_recovery = MagicMock()
+        self.assertEqual(self.run_flow(14000, host='gateway.discord.gg',
+                                       server_failure=True, complete=True), 'unknown')
+        self.proxy.route_recovery.schedule.assert_not_called()
+
+    def test_gateway_eof_in_record_on_real_sockets_schedules_recovery(self):
+        browser, client = socket.socketpair()
+        upstream, server = socket.socketpair()
+        for sock in (browser, client, upstream, server):
+            sock.settimeout(2)
+            self.addCleanup(sock.close)
+        self.proxy.route_recovery = MagicMock()
+        _set_socket_meta(upstream, '162.159.133.234', .001)
+        errors = []
+
+        def relay():
+            try:
+                self.proxy._pipe_tls(client, upstream, 'gateway.discord.gg',
+                                     'combo_tlsrec_tcpsplit', 443, True, 'wifi')
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=relay)
+        worker.start()
+        partial = b'\x17\x03\x03\x40\x00' + b'x' * 4096
+        received = bytearray()
+        try:
+            server.sendall(partial)
+            server.shutdown(socket.SHUT_WR)
+            while True:
+                chunk = browser.recv(8192)
+                if not chunk:
+                    break
+                received.extend(chunk)
+        finally:
+            worker.join(2)
+            if worker.is_alive():
+                self.proxy.is_running = False
+                worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(errors, errors)
+        self.assertEqual(bytes(received), partial)
+        self.assertEqual(self.proxy.route_health.status(
+            'wifi', 'gateway.discord.gg', 443, '162.159.133.234'), 'suspect')
+        self.proxy.route_recovery.schedule.assert_called_once()
 
     def test_immediate_cancel_does_not_become_suspect_while_draining(self):
         self.assertEqual(self.run_flow(14000, end_time=1.1), 'unknown')

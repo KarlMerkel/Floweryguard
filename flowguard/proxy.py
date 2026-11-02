@@ -2621,7 +2621,11 @@ class DPIBypassProxy:
 
         def record_suspect(progress, reason):
             nonlocal suspect_recorded
-            if suspect_recorded or long_lived:
+            upstream_truncated = (reason in ('server_error', 'server_eof')
+                                  and progress.incomplete_record)
+            # Длительный простой допустим для WebSocket, разорванная сервером
+            # TLS-запись — нет. Иначе следующий вход снова выбирает тот же адрес.
+            if suspect_recorded or (long_lived and not upstream_truncated):
                 return
             suspect_recorded = True
             self._record_route_failure(host, port, target_ip, network)
