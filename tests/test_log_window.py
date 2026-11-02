@@ -5,12 +5,45 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import logging
+import threading
 from unittest.mock import Mock, patch
 
 from flowguard import log_viewer
 
 
 class LogWindowTests(unittest.TestCase):
+    def test_paused_viewer_output_does_not_block_session_writer(self):
+        entered, release, written = threading.Event(), threading.Event(), threading.Event()
+        handler = logging.FileHandler(self.path, encoding='utf-8')
+        self.addCleanup(handler.close)
+
+        def paused_print(*args, **kwargs):
+            if args and 'начало' in str(args[0]):
+                entered.set()
+                release.wait(3)
+
+        def write_event():
+            handler.handle(logging.LogRecord('test', 20, '', 0, 'передача продолжается', (), None))
+            written.set()
+
+        with patch.object(log_viewer, 'print', paused_print, create=True):
+            viewer = threading.Thread(target=lambda: log_viewer.main([str(self.path), '--once']))
+            writer = threading.Thread(target=write_event)
+            viewer.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                writer.start()
+                self.assertTrue(written.wait(1), 'Вывод просмотрщика задержал запись сессии')
+                self.assertIn('передача продолжается', self.path.read_text(encoding='utf-8'))
+            finally:
+                release.set()
+                viewer.join(4)
+                if writer.ident is not None:
+                    writer.join(4)
+            self.assertFalse(viewer.is_alive())
+            self.assertFalse(writer.is_alive())
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

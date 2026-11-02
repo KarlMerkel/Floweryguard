@@ -37,17 +37,18 @@ class TestRecoveryRoutes(unittest.TestCase):
         now[0] = 61
         self.assertIsNone(manager.get('wifi', 'discord.com', 443))
 
-    def test_failure_rotates_pairs_and_rate_limits_probes(self):
+    def test_failure_exhausts_pairs_once_and_rate_limits_repetition(self):
         now = [0]
         probe = Mock(return_value=False)
         manager = self.manager(probe, lambda: now[0])
         pairs = [('1.1.1.1', s) for s in ('direct', 'tls_record_frag', 'multi_split')]
         self.assertIsNone(manager.find('wifi', 'discord.com', 443, pairs, 1))
-        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(probe.call_count, 3)
         self.assertIsNone(manager.find('wifi', 'discord.com', 443, pairs, 1))
-        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(probe.call_count, 3)
         now[0] = 6
         manager.find('wifi', 'discord.com', 443, pairs, 1)
+        self.assertEqual(probe.call_count, 6)
         self.assertTrue(any(call.args[3] == 'multi_split' for call in probe.call_args_list))
 
     def test_actual_failure_invalidates_hint(self):

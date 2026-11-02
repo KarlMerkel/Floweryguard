@@ -1,6 +1,6 @@
 """Ограниченные TLS-пробы резервных маршрутов без повторения запросов клиента."""
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import ipaddress
 import logging
@@ -13,11 +13,19 @@ from typing import Optional
 
 from .strategy import StrategyExecutor
 from .route_evidence import Observation, RouteKey
+from .probe_scheduler import ProbeScheduler
 
 
 # Резервные кандидаты CDN, не принудительные маршруты. Каждый требует проверки
 # сертификата целевого имени; пользовательский трафик остаётся сквозным TLS.
 CDN_RECOVERY_CANDIDATES = ('8.6.112.0', '8.47.69.0')
+
+
+def recovery_tls_port_allowed(host, port):
+    """HTTPS и наблюдавшиеся TLS-порты голосовых шлюзов; UDP сюда не входит."""
+    host = (host or '').lower().rstrip('.')
+    voice_host = host == 'discord.media' or host.endswith('.discord.media')
+    return port == 443 or (voice_host and port in (2053, 2083, 2087))
 
 
 @dataclass(frozen=True)
@@ -42,7 +50,7 @@ def probe_tls_route(host, port, ip, strategy, timeout):
 
     try:
         address = ipaddress.ip_address(ip)
-        if not address.is_global or port != 443 or timeout <= 0:
+        if not address.is_global or not recovery_tls_port_allowed(host, port) or timeout <= 0:
             return result('tcp_error')
         execute = getattr(StrategyExecutor, strategy, None)
         if execute is None:
@@ -99,22 +107,25 @@ def verify_tls_route(host, port, ip, strategy, timeout):
 
 
 class RecoveryRoutes:
-    """Не более двух проб одновременно, без очереди сетевых задач и бессрочных результатов."""
+    """Общий ограниченный поиск и отдельный кэш проверенных TLS-кандидатов."""
 
     def __init__(self, probe=None, clock=time.monotonic, evidence=None):
         self._probe = probe
         self._evidence = evidence
         self._clock = clock
         self._lock = threading.Lock()
-        self._gate = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='RouteRecovery')
+        self._scheduler = ProbeScheduler(self._scheduled_probe)
         self._background_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='RouteRecoveryControl')
         self._background = None
-        self._active = []
         self._states = OrderedDict()
+        self._generation = 0
         self._closed = False
 
-    def _run_probe(self, network, host, port, ip, strategy, timeout):
+    def _scheduled_probe(self, scope, pair, timeout):
+        network, host, port, generation = scope
+        return self._run_probe(network, host, port, pair[0], pair[1], timeout, generation)
+
+    def _run_probe(self, network, host, port, ip, strategy, timeout, generation=None):
         started = time.monotonic()
         if self._probe is None:
             result = probe_tls_route(host, port, ip, strategy, timeout)
@@ -122,7 +133,11 @@ class RecoveryRoutes:
             valid = self._probe(host, port, ip, strategy, timeout)
             result = TlsProbeResult('tls_verified' if valid else 'tls_error',
                                     'tls', time.monotonic() - started)
-        if self._evidence is not None and not self._closed:
+        with self._lock:
+            state = self._states.get(self._key(network, host, port))
+            current = not self._closed and (generation is None or
+                       state is not None and state['generation'] == generation)
+        if self._evidence is not None and current:
             self._evidence.record(Observation(
                 RouteKey(network, host, port, ip, strategy), uuid.uuid4().hex,
                 'probe', result.outcome, started, time.monotonic()))
@@ -146,83 +161,77 @@ class RecoveryRoutes:
     def reject(self, network, host, port, ip):
         with self._lock:
             state = self._states.get(self._key(network, host, port))
-            if state and state['route'] and state['route'][0] == ip:
-                state['route'] = None
-                state['expires'] = 0
+            if state and (ip in state['pending_ips'] or
+                          state['route'] is not None and state['route'][0] == ip):
+                self._generation += 1
+                state['generation'] = self._generation
+                state['cooldowns'].clear()
+                if state['route'] and state['route'][0] == ip:
+                    state['route'] = None
+                    state['expires'] = 0
 
     def find(self, network, host, port, pairs, timeout, cancelled=None):
         deadline = time.monotonic() + timeout
-
-        def stopped():
-            return (self._closed or time.monotonic() >= deadline
-                    or (cancelled is not None and cancelled()))
-
-        if stopped() or not pairs:
+        pairs = tuple(dict.fromkeys(pairs))
+        if self._closed or timeout <= 0 or not pairs or (cancelled is not None and cancelled()):
             return None
-        cached = self.get(network, host, port)
-        if cached:
-            return cached if cached in pairs else None
-        # Ожидание входит в тот же бюджет, новых сетевых задач в очереди нет.
-        while not self._gate.acquire(timeout=min(.05, max(0, deadline - time.monotonic()))):
-            if stopped():
+        key = self._key(network, host, port)
+        with self._lock:
+            if self._closed:
                 return None
-            cached = self.get(network, host, port)
-            if cached and cached in pairs:
-                return cached
+            state = self._states.get(key)
+            if state is None:
+                self._generation += 1
+                state = dict(route=None, expires=0, generation=self._generation,
+                             cooldowns=OrderedDict(), pending_ips={})
+                self._states[key] = state
+            self._states.move_to_end(key)
+            while len(self._states) > 128:
+                self._states.popitem(last=False)
+            now = self._clock()
+            if state['route'] in pairs and state['expires'] > now:
+                return state['route']
+            if state['cooldowns'].get(pairs, 0) > now:
+                return None
+            generation = state['generation']
+            ips = {ip for ip, _ in pairs}
+            for ip in ips:
+                state['pending_ips'][ip] = state['pending_ips'].get(ip, 0) + 1
+
         try:
+            def stopped():
+                if cancelled is not None and cancelled():
+                    return True
+                with self._lock:
+                    return (self._closed or self._states.get(key) is not state
+                            or state['generation'] != generation)
+
+            result = self._scheduler.run(key + (generation,), pairs,
+                                         max(0, deadline - time.monotonic()), cancelled=stopped)
+            logging.getLogger('Flowery.Recovery').debug(
+                '[Общий поиск] %s:%s результат=%s кандидатов=%s поколение=%s',
+                host, port, result.status, len(pairs), generation)
             if stopped():
                 return None
-            cached = self.get(network, host, port)
-            if cached and cached in pairs:
-                return cached
-            # Победитель предыдущего поиска мог закончиться раньше второй пробы.
-            while True:
-                with self._lock:
-                    pending = [future for future in self._active if not future.done()]
-                if stopped():
-                    return None
-                if not pending:
-                    break
-                wait(pending, timeout=min(.05, max(0, deadline - time.monotonic())),
-                     return_when=FIRST_COMPLETED)
-            key = self._key(network, host, port)
             with self._lock:
-                if self._closed or any(not future.done() for future in self._active):
+                if self._closed or self._states.get(key) is not state or state['generation'] != generation:
                     return None
-                now = self._clock()
-                state = self._states.setdefault(key, dict(route=None, expires=0, retry=0, cursor=0))
-                self._states.move_to_end(key)
-                while len(self._states) > 128:
-                    self._states.popitem(last=False)
-                if now < state['retry']:
-                    return None
-                state['retry'] = now + 5
-                pairs = list(dict.fromkeys(pairs))
-                chosen = [pairs[(state['cursor'] + i) % len(pairs)] for i in range(min(2, len(pairs)))]
-                state['cursor'] += len(chosen)
-                remaining = max(0, deadline - time.monotonic())
-                jobs = {self._pool.submit(self._run_probe, network, host, port, ip, strategy, remaining): (ip, strategy)
-                        for ip, strategy in chosen}
-                self._active = list(jobs)
-            pending = set(jobs)
-            while pending and not stopped():
-                done, pending = wait(pending, timeout=min(.05, max(0, deadline - time.monotonic())),
-                                     return_when=FIRST_COMPLETED)
-                for future in done:
-                    try:
-                        valid = future.result()
-                    except Exception:
-                        valid = False
-                    if valid:
-                        with self._lock:
-                            if stopped():
-                                return None
-                            state['route'] = jobs[future]
-                            state['expires'] = self._clock() + 60
-                        return jobs[future]
+                if result.status == 'found':
+                    state['route'] = result.route
+                    state['expires'] = self._clock() + 60
+                    return result.route
+                if result.status == 'exhausted':
+                    state['cooldowns'][pairs] = self._clock() + 5
+                    state['cooldowns'].move_to_end(pairs)
+                    while len(state['cooldowns']) > 8:
+                        state['cooldowns'].popitem(last=False)
             return None
         finally:
-            self._gate.release()
+            with self._lock:
+                for ip in ips:
+                    state['pending_ips'][ip] -= 1
+                    if not state['pending_ips'][ip]:
+                        del state['pending_ips'][ip]
 
     def schedule(self, callback):
         """Одна фоновая задача без очереди: обработчик передачи не ждёт сетевых проб."""
@@ -243,10 +252,8 @@ class RecoveryRoutes:
         with self._lock:
             self._closed = True
             self._states.clear()
-            for future in self._active:
-                future.cancel()
             if self._background is not None:
                 self._background.cancel()
         # Уже начатые пробы имеют общий короткий deadline; новых задач не будет.
-        self._pool.shutdown(wait=False)
+        self._scheduler.close()
         self._background_pool.shutdown(wait=False)

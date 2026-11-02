@@ -24,7 +24,7 @@ import weakref
 import uuid
 from .route_health import RouteHealth
 from .route_evidence import RouteEvidence, RouteKey, Observation, classify_transfer
-from .route_recovery import RecoveryRoutes, CDN_RECOVERY_CANDIDATES
+from .route_recovery import RecoveryRoutes, CDN_RECOVERY_CANDIDATES, recovery_tls_port_allowed
 from .tls_transport import relay_tls
 from .tls_parser import collect_client_hello, is_replayable_client_hello
 from typing import Optional, Tuple, List, Dict, Any, Set
@@ -1229,7 +1229,7 @@ class DPIBypassProxy:
 
     def _recovery_enabled_for(self, host, port):
         return (getattr(self, 'route_recovery', None) is not None and self.is_running
-                and port == 443
+                and recovery_tls_port_allowed(host, port)
                 and (is_discord_network_host(host) or _matches_domain(host, ('discord.media',)))
                 and not _configured_host_ip(host, getattr(self, 'config', None)))
 
