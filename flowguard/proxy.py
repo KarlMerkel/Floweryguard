@@ -1228,10 +1228,28 @@ class DPIBypassProxy:
             recovery.reject(network, host, port, ip)
 
     def _recovery_enabled_for(self, host, port):
-        return (getattr(self, 'route_recovery', None) is not None and self.is_running
-                and recovery_tls_port_allowed(host, port)
-                and (is_discord_network_host(host) or _matches_domain(host, ('discord.media',)))
-                and not _configured_host_ip(host, getattr(self, 'config', None)))
+        if (getattr(self, 'route_recovery', None) is None or not self.is_running
+                or not recovery_tls_port_allowed(host, port) or is_plain_ip(host)
+                or _configured_host_ip(host, getattr(self, 'config', None))):
+            return False
+        if is_discord_network_host(host) or _matches_domain(host, ('discord.media',)):
+            return True
+        # Область CDN подтверждается свежим DNS этой сети, не именем сайта.
+        # Это только допуск пробы: каждый резерв ещё должен пройти проверку TLS.
+        entry = _RESOLVED_IPS_CACHE.get(self._resolved_cache_key(host))
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            return False
+        observed, addresses = entry
+        if not 0 <= time.time() - observed < 300:
+            return False
+        for ip in addresses:
+            try:
+                address = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if address.is_global and is_cloudflare_anycast_ip(ip):
+                return True
+        return False
 
     def _connect_with_recovery(self, host, port, network):
         """Пробует проверенный резерв до ответа 502, когда обычные TCP-маршруты отказали."""
@@ -1239,7 +1257,7 @@ class DPIBypassProxy:
         if sock is not None or not self._recovery_enabled_for(host, port):
             return sock
         preferred = self._fixed_strategy(host) or self.strategy_engine.select_strategy(
-            host, is_discord=True)
+            host, is_discord=is_discord_host(host))
         recovered = self._discover_tls_route(host, port, preferred, 2.5, expected_network=network)
         if not recovered:
             return None
@@ -1323,6 +1341,7 @@ class DPIBypassProxy:
                 excluded_set.add(str(exclude_ip))
 
         conn_to = timeout if timeout is not None else min(5.0, float(self.timeout))
+        connect_deadline = time.monotonic() + conn_to
         health = getattr(self, 'route_health', None)
         network = getattr(getattr(self, 'strategy_engine', None), '_current_network', 'default')
 
@@ -1609,6 +1628,23 @@ class DPIBypassProxy:
         # Передача данных важнее доступности TCP и начального приоритета Anycast.
         recovery = getattr(self, 'route_recovery', None)
         hint = recovery.get(network, host, port) if recovery is not None else None
+        if (not hint and not target_ip and health and recovery is not None
+                and self._recovery_enabled_for(host, port)
+                and any(health.status(network, host, port, ip) == 'suspect' for ip in candidate_ips)
+                and not any(health.status(network, host, port, ip) == 'progress' for ip in candidate_ips)):
+            # Следующий запрос не должен обгонять фоновый поиск после обрыва.
+            # Ожидание входит в бюджет подключения; данные клиента не повторяются.
+            remaining = max(0.0, connect_deadline - time.monotonic())
+            preferred = self._fixed_strategy(host) or self.strategy_engine.select_strategy(
+                host, is_discord=is_discord_host(host))
+            self._discover_tls_route(host, port, preferred, min(2.5, remaining),
+                                     expected_network=network)
+            if not self.is_running or network != getattr(self.strategy_engine, '_current_network', 'default'):
+                return None
+            hint = recovery.get(network, host, port)
+            conn_to = min(conn_to, max(0.0, connect_deadline - time.monotonic()))
+            if conn_to <= 0:
+                return None
         usable_hint = bool(hint and hint[0] not in excluded_set and available(hint[0]))
         if usable_hint:
             candidate_ips = [hint[0]] + [ip for ip in candidate_ips if ip != hint[0]]
