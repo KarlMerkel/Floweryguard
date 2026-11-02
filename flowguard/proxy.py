@@ -2055,6 +2055,9 @@ class DPIBypassProxy:
             return selected
         network = getattr(self.strategy_engine, '_current_network', 'default')
         stalled = health.stalled_strategies(network, host, port, ip)
+        evidence = getattr(self, 'route_evidence', None)
+        if evidence is not None:
+            stalled |= evidence.suspect_strategies(network, host, port, ip)
         avoid = stalled | set(excluded)
         for candidate in health.progressing_strategies(network, host, port, ip):
             if candidate not in avoid and self.strategy_engine.allowed_strategy(candidate) == candidate:
@@ -2612,26 +2615,32 @@ class DPIBypassProxy:
 
         def record_progress():
             observe('transfer_progress')
-            self.route_health.record(network, host, port, target_ip, 'progress')
-            self.route_health.record_strategy(network, host, port, target_ip, strategy, 'progress')
-            # Старое соединение не должно обучать новую сеть после смены профиля.
-            if network != getattr(self.strategy_engine, '_current_network', 'default'):
-                return
-            mark_ip_working(target_ip, host)
+
+            def publish():
+                self.route_health.record(network, host, port, target_ip, 'progress')
+                self.route_health.record_strategy(network, host, port, target_ip, strategy, 'progress')
+                # Старое соединение не должно обучать новую сеть после смены профиля.
+                if network == getattr(self.strategy_engine, '_current_network', 'default'):
+                    mark_ip_working(target_ip, host)
+
+            if evidence_route is not None:
+                evidence.publish_progress(evidence_route, publish)
+            else:
+                publish()
 
         def record_suspect(progress, reason):
             nonlocal suspect_recorded
-            upstream_truncated = (reason in ('server_error', 'server_eof')
-                                  and progress.incomplete_record)
-            # Длительный простой допустим для WebSocket, разорванная сервером
-            # TLS-запись — нет. Иначе следующий вход снова выбирает тот же адрес.
-            if suspect_recorded or (long_lived and not upstream_truncated):
+            upstream_failed = (reason == 'server_error' or
+                               reason == 'server_eof' and progress.incomplete_record)
+            # Ошибка сокета — отказ транспорта даже на границе целой TLS-записи.
+            # Это не доказательство неполного HTTP или блокировки провайдером.
+            if suspect_recorded or (long_lived and not upstream_failed):
                 return
             suspect_recorded = True
             self._record_route_failure(host, port, target_ip, network)
             self.route_health.record_strategy(network, host, port, target_ip, strategy, 'suspect')
             logger.info(
-                '[Маршрут] %s:%s через %s: ожидание ответа/частичной TLS-записи после %s байт (%s, техника %s); '
+                '[Маршрут] %s:%s через %s: ошибка передачи или ожидание TLS после %s байт (%s, техника %s); '
                 'приоритет адреса временно снижен для новых соединений',
                 host, port, target_ip, progress.server_bytes, reason, strategy)
             recovery = getattr(self, 'route_recovery', None)
@@ -2652,11 +2661,13 @@ class DPIBypassProxy:
             outcome = progress.finish(reason, time.monotonic())
             observed_outcome = classify_transfer(progress, reason)
             observe(observed_outcome)
+            if observed_outcome in ('server_error', 'upstream_write_error'):
+                outcome = 'suspect'
             if evidence_route is not None:
                 summary = evidence.summary(evidence_route)
                 logger.debug(
                     '[Наблюдение] попытка=%s %s:%s IP=%s техника=%s источник=client '
-                    'результат=%s рекомендация=%s полнота_HTTP=неизвестна режим=наблюдение',
+                    'результат=%s рекомендация=%s полнота_HTTP=неизвестна режим=контроль_ошибок',
                     attempt_id, host, port, target_ip, strategy, observed_outcome, summary.preference)
             logger.debug(
                 '[TLS-маршрут] %s:%s через %s, техника %s: tx=%s rx=%s, %.2f с, %s, оценка %s; '
@@ -2667,6 +2678,7 @@ class DPIBypassProxy:
                 record_suspect(progress, reason)
             elif (outcome == 'progress' and not suspect_recorded and
                   reason in ('server_eof', 'client_eof') and host and strategy and strategy != 'http' and
+                  (evidence_route is None or evidence.summary(evidence_route).preference not in ('suspect', 'mixed')) and
                   network == getattr(self.strategy_engine, '_current_network', 'default')):
                 self.strategy_engine.record_success(host, strategy, ip=target_ip)
         finally:

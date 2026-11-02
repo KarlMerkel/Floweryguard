@@ -114,11 +114,12 @@ class TestTlsRouteProgress(unittest.TestCase):
         self.proxy.strategy_engine.record_success.assert_not_called()
         self.proxy.strategy_engine.record_failure.assert_not_called()
 
-    def test_gateway_complete_record_error_remains_uncertain(self):
+    def test_gateway_complete_record_error_is_transport_failure_not_http_success(self):
         self.proxy.route_recovery = MagicMock()
         self.assertEqual(self.run_flow(14000, host='gateway.discord.gg',
-                                       server_failure=True, complete=True), 'unknown')
-        self.proxy.route_recovery.schedule.assert_not_called()
+                                       server_failure=True, complete=True), 'suspect')
+        self.proxy.route_recovery.schedule.assert_called_once()
+        self.proxy.strategy_engine.record_success.assert_not_called()
 
     def test_gateway_eof_in_record_on_real_sockets_schedules_recovery(self):
         browser, client = socket.socketpair()

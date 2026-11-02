@@ -112,7 +112,7 @@ class RouteEvidence:
         self._max_routes = max_routes
         self._max_attempts = max_attempts
         self._routes = OrderedDict()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def record(self, observation):
         """Принимает новый снимок; запоздавшее событие не продлевает его срок."""
@@ -183,6 +183,24 @@ class RouteEvidence:
         order = {'control': 0, 'progress': 1, 'tls_verified': 2,
                  'unknown': 3, 'mixed': 4, 'suspect': 5}
         return sorted(candidates, key=lambda route: order[self.summary(route).preference])
+
+    def suspect_strategies(self, network, host, port, ip):
+        """Свежие отказы точной пары важнее старых положительных подсказок."""
+        host = host.lower().rstrip('.')
+        with self._lock:
+            routes = [route for route in self._routes
+                      if (route.network, route.host, route.port, route.ip) ==
+                      (network, host, port, ip)]
+        return {route.strategy for route in routes
+                if self.summary(route).preference in ('suspect', 'mixed')}
+
+    def publish_progress(self, route, publish):
+        """Атомарно проверяет новые отказы и обновляет только локальные кэши."""
+        with self._lock:
+            if self.summary(route).preference in ('suspect', 'mixed'):
+                return False
+            publish()
+            return True
 
     def clear(self):
         with self._lock:
