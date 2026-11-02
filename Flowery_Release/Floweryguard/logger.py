@@ -176,7 +176,7 @@ def _get_app_version() -> str:
             from Floweryguard import __version__
             return __version__
         except Exception:
-            return "1.4.0-dev.2"
+            return "1.4.0-dev.3"
 
 
 # Единый путь к файлу текущей запущенной сессии: Flowery_v<версия>_<время_запуска>.log
