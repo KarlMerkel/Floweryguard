@@ -18,7 +18,7 @@ try:
     except ImportError:
         from flowguard import __version__
 except Exception:
-    __version__ = "1.4.0-dev.4"
+    __version__ = "1.4.0-dev.5"
 
 logger = logging.getLogger("Flowery.Tray")
 
