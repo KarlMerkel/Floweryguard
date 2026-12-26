@@ -22,9 +22,12 @@ import struct
 import queue
 import weakref
 import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from .route_health import RouteHealth
 from .route_evidence import RouteEvidence, RouteKey, Observation, classify_transfer
 from .route_recovery import RecoveryRoutes, CDN_RECOVERY_CANDIDATES, recovery_tls_port_allowed
+from .route_state import RouteState, SynCooldownTracker
+from .dns_router import is_bogon_or_sinkhole_ip, filter_public_ips
 from .tls_transport import relay_tls
 from .tls_parser import collect_client_hello, is_replayable_client_hello
 from typing import Optional, Tuple, List, Dict, Any, Set
@@ -244,38 +247,43 @@ class ThreadSafeBoundedCache:
 _FALLBACK_DNS_SERVERS = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "9.9.9.9", "77.88.8.8"]
 _DNS_CACHE = ThreadSafeBoundedCache(maxsize=1024, default_ttl=300)
 _RESOLVED_IPS_CACHE = ThreadSafeBoundedCache(maxsize=1024, default_ttl=300)
-_WORKING_IP_CACHE = ThreadSafeBoundedCache(maxsize=1024)
+_SUSPECT_DOH_REFRESH_CACHE = ThreadSafeBoundedCache(maxsize=512, default_ttl=30.0)
+_WORKING_IP_CACHE = ThreadSafeBoundedCache(maxsize=1024, default_ttl=300.0)
 _DEAD_IP_CACHE = ThreadSafeBoundedCache(maxsize=2048)
+
+_SYS_DNS_MAX_WORKERS = 16
+_SYS_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=_SYS_DNS_MAX_WORKERS, thread_name_prefix="SysDNS")
+_SYS_DNS_SEM = threading.BoundedSemaphore(_SYS_DNS_MAX_WORKERS)
+
+
+def _resolve_system_dns(host: str, port: int, timeout: float):
+    """Ограниченный по времени и числу активных запросов системный DNS."""
+    if timeout <= 0 or not _SYS_DNS_SEM.acquire(blocking=False):
+        return []
+    resolver = socket.getaddrinfo
+
+    def _run():
+        try:
+            return resolver(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        finally:
+            _SYS_DNS_SEM.release()
+
+    try:
+        future = _SYS_DNS_EXECUTOR.submit(_run)
+    except Exception:
+        _SYS_DNS_SEM.release()
+        return []
+    try:
+        return future.result(timeout=timeout) or []
+    except (FuturesTimeoutError, Exception):
+        return []
 _IP_DEAD_STRIKES: Dict[str, int] = {}
 _IP_FAILURES: Dict[str, Set[str]] = {}
 _IP_DEAD_STRIKES_LOCK = threading.Lock()
 _IP_FAILURES_LOCK = threading.Lock()
 
 
-# Служебные диапазоны IPv4: RFC 1918, RFC 6598, RFC 2544 и зарезервированные классы.
-# Доступность публичных адресов определяется наблюдениями, а не этим списком.
-_NON_PUBLIC_V4 = tuple(ipaddress.ip_network(network) for network in (
-    '0.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
-    '100.64.0.0/10', '198.18.0.0/15', '240.0.0.0/4'))
-_LOCAL_V6 = ipaddress.ip_network('fc00::/7')  # ULA, RFC 4193.
-
-
-def is_bogon_or_sinkhole_ip(ip: Optional[str]) -> bool:
-    """Отсекает служебные адреса; не объявляет публичные узлы заглушками."""
-    if not isinstance(ip, str) or not ip.strip():
-        return True
-    try:
-        address = ipaddress.ip_address(ip.strip())
-    except ValueError:
-        # В старых путях вызова здесь может быть имя хоста: его ещё предстоит разрешить.
-        return False
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    if address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
-        return True
-    if address.version == 4:
-        return any(address in network for network in _NON_PUBLIC_V4)
-    return address in _LOCAL_V6
+# is_bogon_or_sinkhole_ip импортируется из flowguard.dns_router (единый источник правды).
 
 
 def is_ip_dead(ip: str) -> bool:
@@ -470,9 +478,9 @@ _FAILOVER_MANAGERS_LOCK = threading.Lock()
 def get_dns_failover_manager(config=None, force_new: bool = False):
     try:
         try:
-            from Floweryguard.doh_resolver import DNSFailoverManager, DNS_PRESETS, DoHProvider
-        except ImportError:
             from flowguard.doh_resolver import DNSFailoverManager, DNS_PRESETS, DoHProvider
+        except ImportError:
+            from Floweryguard.doh_resolver import DNSFailoverManager, DNS_PRESETS, DoHProvider
         server = None
         if config:
             if hasattr(config, "_overrides") and "server" in config._overrides:
@@ -740,11 +748,13 @@ class DPIBypassProxy:
         self.route_health = RouteHealth()
         self.route_evidence = RouteEvidence()
         self.route_recovery = RecoveryRoutes(evidence=self.route_evidence)
+        self.route_state = RouteState(self.route_health, self.route_evidence, self.route_recovery)
         self.host = config.proxy_host
         self.port = config.proxy_port
         self.buffer_size = config.buffer_size
         self.timeout = config.timeout
         self.is_running = False
+        self._stopping = False
         self.server_sock: Optional[socket.socket] = None
         self._lock = threading.Lock()
         self._whitelist_lock = threading.Lock()
@@ -762,7 +772,6 @@ class DPIBypassProxy:
         self.strategy_engine.configure_allowed(
             tcp_split=config.tcp_split,
             tls_record_frag=config.tls_record_frag,
-            oob_data=config.oob_data
         )
         # Синтетический ClientHello не проверяет загрузку. Не запускаем лишний
         # фоновый сетевой поток: диагностические пробы выполняет калибровка.
@@ -800,11 +809,6 @@ class DPIBypassProxy:
         else:
             body = b"Microsoft NCSI"
         return b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n" + body
-
-    def _mask_user_agent(self, req: bytes) -> bytes:
-        if b"Windows NT" in req:
-            return req.replace(b"Windows NT 10.0; Win64; x64", b"Android 14; Mobile").replace(b"Windows NT", b"Android 14")
-        return req
 
     def _check_reload_whitelist(self) -> None:
         """Проверяет изменение whitelist.txt и перезагружает на лету (hot-reload)."""
@@ -846,13 +850,12 @@ class DPIBypassProxy:
             logger.error("Не удалось открыть %s:%s; проверьте, не занят ли порт другой программой", self.host, self.port)
             raise
         self.server_sock.listen(128)
+        self._stopping = False
         self.is_running = True
 
         tcp_split_status = "\033[92mВКЛ\033[0m" if self.config.tcp_split else "\033[90mВЫКЛ\033[0m"
         tls_frag_status = "\033[92mВКЛ\033[0m" if self.config.tls_record_frag else "\033[90mВЫКЛ\033[0m"
-        oob_status = "\033[92mВКЛ\033[0m" if self.config.oob_data else "\033[90mВЫКЛ\033[0m"
         host_obf_status = "\033[92mВКЛ\033[0m" if self.config.http_host_obfuscation else "\033[90mВЫКЛ\033[0m"
-        whitelist_status = f"\033[92mВКЛ\033[0m ({self.config.whitelist_whitelisted_sni})" if self.config.whitelist_fake_sni_record else "\033[90mВЫКЛ\033[0m"
         wl_mode = "Строго whitelist" if self.config.only_target_domains else "Глобальный + Whitelist"
 
         auto_strat_status = "\033[92mВКЛ (Thompson Sampling Nova-style)\033[0m" if self.config.auto_strategy else f"\033[90mВЫКЛ ({self.config.default_strategy})\033[0m"
@@ -861,9 +864,7 @@ class DPIBypassProxy:
         print(f"    - Auto-Strategy Engine: {auto_strat_status}")
         print(f"    - TCP Split: {tcp_split_status}")
         print(f"    - TLS Record Fragmentation: {tls_frag_status} (полная поддержка Discord & Voice)")
-        print(f"    - OOB Urgent Data: {oob_status}")
         print(f"    - HTTP Host Obfuscation: {host_obf_status}")
-        print(f"    - Whitelist Fake SNI Desync: {whitelist_status}")
         with self._whitelist_lock:
             wl_count = len(self.whitelist_domains)
         print(f"    - Whitelist доменов: \033[92m{wl_count}\033[0m хостов ({self.config.whitelist_file}, режим: {wl_mode})")
@@ -910,6 +911,7 @@ class DPIBypassProxy:
 
     def stop(self) -> None:
         """Останавливает сервер и сохраняет обученные веса стратегий."""
+        self._stopping = True
         self.is_running = False
         recovery = getattr(self, 'route_recovery', None)
         if recovery is not None:
@@ -962,8 +964,6 @@ class DPIBypassProxy:
             try:
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)  # scaled from 524288 to 1MB
-                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)  # scaled from 524288 to 1MB
             except Exception:
                 pass
 
@@ -1010,6 +1010,10 @@ class DPIBypassProxy:
                 target_sock = self._connect_with_recovery(target_host, target_port, route_network)
                 logger.debug('[CONNECT] %s:%s: tcp=%s за %.3f с', target_host, target_port,
                              'connected' if target_sock else 'failed', time.monotonic() - connect_started)
+                if target_sock and getattr(self, "_stopping", False):
+                    _safe_close_socket(target_sock)
+                    target_sock = None
+                    return
                 if not target_sock:
                     try:
                         client_sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -1072,6 +1076,103 @@ class DPIBypassProxy:
             if target_sock:
                 _safe_close_socket(target_sock)
 
+    @staticmethod
+    def _strip_proxy_connection_header(raw_req: bytes) -> bytes:
+        """Удаляет hop-by-hop заголовок Proxy-Connection, сохраняя остальные заголовки и тело."""
+        separator = b"\r\n\r\n" if b"\r\n\r\n" in raw_req else (b"\n\n" if b"\n\n" in raw_req else b"")
+        if not separator:
+            return raw_req
+        head, sep, body = raw_req.partition(separator)
+        eol = b"\r\n" if separator == b"\r\n\r\n" else b"\n"
+        lines = head.split(eol)
+        filtered = [lines[0]] + [
+            line for line in lines[1:]
+            if not line.lower().startswith(b"proxy-connection:")
+        ]
+        if len(filtered) == len(lines):
+            return raw_req
+        return eol.join(filtered) + sep + body
+
+    @staticmethod
+    def _is_replayable_http_request(raw_req: bytes) -> bool:
+        """Повторять допустимо только идемпотентный GET/HEAD без тела."""
+        method = raw_req.partition(b" ")[0].upper()
+        if method not in (b"GET", b"HEAD"):
+            return False
+        separator = b"\r\n\r\n" if b"\r\n\r\n" in raw_req else (b"\n\n" if b"\n\n" in raw_req else b"")
+        if not separator:
+            return False
+        head, _, body = raw_req.partition(separator)
+        if body:
+            return False
+        for line in head.splitlines()[1:]:
+            lower = line.lower()
+            if lower.startswith(b"transfer-encoding:"):
+                return False
+            if lower.startswith(b"content-length:"):
+                val = lower.split(b":", 1)[1].strip()
+                if val and val != b"0":
+                    return False
+        return True
+
+    def _send_http_with_split(self, sock: socket.socket, req: bytes) -> None:
+        """Разделяет HTTP-заголовки посередине значения Host без изменения содержимого."""
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        separator = b"\r\n\r\n" if b"\r\n\r\n" in req else (b"\n\n" if b"\n\n" in req else b"")
+        head = req.partition(separator)[0] if separator else req
+        lower_head = head.lower()
+        split_pos = None
+        for marker in (b"\r\nhost:", b"\nhost:"):
+            idx = lower_head.find(marker)
+            if idx != -1:
+                val_start = idx + len(marker)
+                while val_start < len(head) and head[val_start:val_start + 1] in (b" ", b"\t"):
+                    val_start += 1
+                val_end = head.find(b"\n", val_start)
+                if val_end == -1:
+                    val_end = len(head)
+                if val_end > val_start and head[val_end - 1:val_end] == b"\r":
+                    val_end -= 1
+                if val_end - val_start >= 2:
+                    split_pos = val_start + (val_end - val_start) // 2
+                break
+        if split_pos is None:
+            split_pos = min(24, len(req) // 2)
+        if 0 < split_pos < len(req):
+            sock.sendall(req[:split_pos])
+            delay = getattr(getattr(self, "config", None), "fragment_delay", 0.001)
+            if delay > 0:
+                time.sleep(delay)
+            sock.sendall(req[split_pos:])
+        else:
+            sock.sendall(req)
+
+    def _probe_http_response(self, sock: socket.socket, timeout: float) -> Tuple[str, Optional[bytes]]:
+        """Ожидает первые байты ответа сервера на HTTP-запрос."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not getattr(self, "_stopping", False):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "silent_drop", None
+            try:
+                readable, _, errors = select.select([sock], [], [sock], min(0.1, remaining))
+            except (OSError, ValueError):
+                return "rst", None
+            if errors:
+                return "rst", None
+            if readable:
+                try:
+                    data = sock.recv(getattr(self, "buffer_size", 65536))
+                except OSError:
+                    return "rst", None
+                if data:
+                    return "success", data
+                return "eof", None
+        return "stopped", None
+
     def _handle_http_request(self, client_sock: socket.socket, raw_req: bytes, target: str) -> None:
         """Обрабатывает входящий незашифрованный HTTP-запрос (порт 80).
         
@@ -1094,7 +1195,13 @@ class DPIBypassProxy:
             lower_path = path.lower()
 
             self._check_reload_whitelist()
-            is_whitelisted = is_host_in_whitelist(target_host, self.whitelist_domains)
+            wl_lock = getattr(self, "_whitelist_lock", None)
+            if wl_lock:
+                with wl_lock:
+                    wl_domains = getattr(self, "whitelist_domains", set())
+            else:
+                wl_domains = getattr(self, "whitelist_domains", set())
+            is_whitelisted = is_host_in_whitelist(target_host, wl_domains)
             is_tracker = any(t in lower_host for t in ("rutracker", "nnmclub", "rutor", "kinozal", "t-ru.org"))
             is_yt = is_google_or_youtube_host(lower_host)
             if self.config.ncsi_spoof and self._is_ncsi_request(target_host, path):
@@ -1133,8 +1240,17 @@ class DPIBypassProxy:
                     pass
                 return
 
-            strat_used = "http"
+            route_network = getattr(getattr(self, "strategy_engine", None), "_current_network", "default")
+            req_method = raw_req.partition(b" ")[0].decode("ascii", errors="ignore").upper()
+            logger.debug('[HTTP] %s:%s %s: разрешение адреса и подключение', target_host, target_port, req_method)
+            connect_started = time.monotonic()
             target_sock = self._connect_target(target_host, target_port)
+            logger.debug('[HTTP] %s:%s: tcp=%s за %.3f с', target_host, target_port,
+                         'connected' if target_sock else 'failed', time.monotonic() - connect_started)
+            if target_sock and getattr(self, "_stopping", False):
+                _safe_close_socket(target_sock)
+                target_sock = None
+                return
             if not target_sock:
                 try:
                     client_sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -1155,10 +1271,121 @@ class DPIBypassProxy:
                         new_fl = fl_parts[0] + b" " + path.encode("latin1", errors="ignore") + b" " + fl_parts[2]
                         clean_req = new_fl + rest_b
 
+            clean_req = self._strip_proxy_connection_header(clean_req)
+
             # Применяем HTTP Host Obfuscation, если включено
             mod_req = self._obfuscate_http_request(clean_req, host=target_host)
-            target_sock.sendall(mod_req)
+            strat_used = "http"
             init_resp = None
+
+            cfg = getattr(self, "config", None)
+            use_http_fallback = (
+                self._is_replayable_http_request(clean_req)
+                and bool(getattr(cfg, "http_host_obfuscation", False))
+                and type(target_sock) is socket.socket
+            )
+
+            if not use_http_fallback:
+                target_sock.sendall(mod_req)
+            else:
+                evidence = getattr(self, "route_evidence", None)
+                can_split = bool(getattr(cfg, "tcp_split", False)) and not is_gaming_host(target_host)
+                strat_used = "http_split" if can_split else "http"
+                budget_deadline = time.monotonic() + 5.0
+                tried_ips: Set[str] = set()
+                tried_pairs: Set[Tuple[Optional[str], str]] = set()
+                attempt_sock = target_sock
+                target_sock = None
+
+                def record_http_fail(ip: Optional[str], strat: str, reason: str, started_at: float) -> None:
+                    if ip:
+                        self._record_route_failure(target_host, target_port, ip, route_network)
+                    if evidence is not None and target_host and ip and strat:
+                        now = time.monotonic()
+                        out = "response_timeout" if reason == "silent_drop" else "server_error"
+                        evidence.record(Observation(
+                            RouteKey(route_network, target_host, target_port, ip, strat),
+                            uuid.uuid4().hex, "client", out, min(started_at, now), now
+                        ))
+                    logger.info('[HTTP-повтор] %s:%s ip=%s техника=%s: %s',
+                                target_host, target_port, ip, strat, reason)
+
+                for attempt_idx in range(3):
+                    if attempt_sock is None or getattr(self, "_stopping", False):
+                        break
+                    cur_ip = _get_socket_meta(attempt_sock).get("target_ip")
+                    if not cur_ip:
+                        try:
+                            peer = attempt_sock.getpeername()
+                            cur_ip = peer[0] if isinstance(peer, tuple) and peer else None
+                        except OSError:
+                            cur_ip = None
+                    if cur_ip:
+                        tried_ips.add(cur_ip)
+                    tried_pairs.add((cur_ip, strat_used))
+                    attempt_started = time.monotonic()
+                    status = "send_error"
+                    resp = None
+                    try:
+                        attempt_sock.settimeout(min(2.5, max(0.5, budget_deadline - time.monotonic())))
+                        if strat_used == "http_split":
+                            self._send_http_with_split(attempt_sock, mod_req)
+                        else:
+                            attempt_sock.sendall(mod_req)
+                        wait_to = min(2.5, float(getattr(self, "timeout", 15)), max(0.2, budget_deadline - time.monotonic()))
+                        status, resp = self._probe_http_response(attempt_sock, wait_to)
+                    except OSError:
+                        status = "rst"
+
+                    if status == "success" and resp:
+                        target_sock = attempt_sock
+                        init_resp = resp
+                        client_sock.sendall(init_resp)
+                        break
+
+                    _safe_close_socket(attempt_sock)
+                    attempt_sock = None
+                    if status == "stopped" or getattr(self, "_stopping", False):
+                        return
+                    record_http_fail(cur_ip, strat_used, status, attempt_started)
+
+                    if attempt_idx >= 2:
+                        break
+                    rem = budget_deadline - time.monotonic()
+                    if rem <= 0.2:
+                        break
+
+                    next_sock = self._connect_target(
+                        target_host, target_port, exclude_ip=tried_ips, timeout=min(2.0, rem)
+                    )
+                    if next_sock is not None:
+                        attempt_sock = next_sock
+                        strat_used = "http_split" if can_split else "http"
+                        continue
+
+                    if can_split and cur_ip:
+                        alt_strat = "http" if strat_used == "http_split" else "http_split"
+                        if (cur_ip, alt_strat) not in tried_pairs:
+                            next_sock = self._connect_target(
+                                target_host, target_port, target_ip=cur_ip, timeout=min(1.5, rem)
+                            )
+                            if next_sock is not None:
+                                attempt_sock = next_sock
+                                strat_used = alt_strat
+                                continue
+                    break
+
+                if attempt_sock is not None and target_sock is None:
+                    _safe_close_socket(attempt_sock)
+
+                if target_sock is None:
+                    if not getattr(self, "_stopping", False):
+                        try:
+                            client_sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                            client_sock.shutdown(socket.SHUT_WR)
+                        except Exception:
+                            pass
+                    return
 
             # Переходим к двунаправленной пересылке трафика
             self._pipe_sockets(
@@ -1166,7 +1393,10 @@ class DPIBypassProxy:
                 target_sock,
                 host=effective_host,
                 strategy=strat_used,
-                got_initial_response=bool(init_resp)
+                got_initial_response=bool(init_resp),
+                target_port=target_port,
+                route_network=route_network,
+                initial_client_request=True,
             )
         finally:
             if target_sock:
@@ -1181,8 +1411,6 @@ class DPIBypassProxy:
             s.settimeout(timeout)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)  # scaled from 524288 to 1MB
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)  # scaled from 524288 to 1MB
             t0 = time.time()
             s.connect((ip, port))
             _set_socket_meta(s, ip, max(0.001, time.time() - t0))
@@ -1193,13 +1421,42 @@ class DPIBypassProxy:
             return None
 
     def flush_stale_caches(self) -> None:
-        """Сброс кэша рабочих, мертвых и разрешенных IP."""
+        """Сброс кэша рабочих, мертвых, разрешенных IP и новых подсистем маршрутизации."""
         _DEAD_IP_CACHE.clear()
         _WORKING_IP_CACHE.clear()
         _DNS_CACHE.clear()
         _RESOLVED_IPS_CACHE.clear()
+        _SUSPECT_DOH_REFRESH_CACHE.clear()
         with _SINGLE_FLIGHT_LOCK:
             _HOST_RESOLVE_LOCKS.clear()
+        health = getattr(self, 'route_health', None)
+        if health is not None and hasattr(health, 'clear'):
+            health.clear()
+        evidence = getattr(self, 'route_evidence', None)
+        if evidence is not None and hasattr(evidence, 'clear'):
+            evidence.clear()
+        recovery = getattr(self, 'route_recovery', None)
+        if recovery is not None and hasattr(recovery, 'clear'):
+            recovery.clear()
+        state = getattr(self, 'route_state', None)
+        if state is not None and hasattr(state, 'syn_cooldown'):
+            state.syn_cooldown.clear()
+        harvester = getattr(self, 'doh_harvester', None)
+        if harvester is not None:
+            h_cache = getattr(harvester, '_cache', None)
+            if h_cache is not None and hasattr(h_cache, 'clear'):
+                h_cache.clear()
+        failover = getattr(self, 'dns_failover', None)
+        if failover is not None:
+            for attr in ('cache', '_cache'):
+                f_cache = getattr(failover, attr, None)
+                if f_cache is not None and hasattr(f_cache, 'clear'):
+                    f_cache.clear()
+            active_res = getattr(failover, '_active_resolver', None) or getattr(failover, 'primary', None)
+            if active_res is not None:
+                r_cache = getattr(active_res, 'cache', None)
+                if r_cache is not None and hasattr(r_cache, 'clear'):
+                    r_cache.clear()
 
     def _resolved_cache_key(self, host):
         """Адреса из DNS одной сети не переносятся в другую при смене профиля на лету."""
@@ -1289,12 +1546,14 @@ class DPIBypassProxy:
                    if self.strategy_engine.allowed_strategy(method) == method
                    and hasattr(StrategyExecutor, method)]
         recent = [ip for ip in self.route_health.proven_ips(network, port)
-                  if is_cloudflare_anycast_ip(ip)]
-        candidates = list(dict.fromkeys(list(CDN_RECOVERY_CANDIDATES) + recent))[:8]
+                  if is_cloudflare_anycast_ip(ip) or ip in CDN_RECOVERY_CANDIDATES]
+        proven_cdn = [ip for ip in recent if ip in CDN_RECOVERY_CANDIDATES]
+        candidates = list(dict.fromkeys(proven_cdn + list(CDN_RECOVERY_CANDIDATES) + recent))[:8]
+        evidence = getattr(self, 'route_evidence', None)
         pairs = [(ip, method) for method in methods for ip in candidates
                  if not is_bogon_or_sinkhole_ip(ip)
-                 and method not in self.route_health.stalled_strategies(network, host, port, ip)]
-        evidence = getattr(self, 'route_evidence', None)
+                 and method not in self.route_health.stalled_strategies(network, host, port, ip)
+                 and (evidence is None or method not in evidence.suspect_strategies(network, host, port, ip))]
         if evidence is not None and pairs:
             routes = [RouteKey(network, host, port, ip, method) for ip, method in pairs]
             suggested = evidence.rank(routes)[0]
@@ -1324,6 +1583,8 @@ class DPIBypassProxy:
         """
         ipv6_enabled = getattr(getattr(self, "config", None), "ipv6_mode", "disabled") != "disabled"
         if ":" in host and not ipv6_enabled:
+            return None
+        if getattr(self, "_stopping", False):
             return None
 
         def available(ip):
@@ -1405,7 +1666,8 @@ class DPIBypassProxy:
                 # 2.1 Получаем IP-адреса хоста через getaddrinfo (Dual-Stack IPv4 + IPv6)
                 if not candidate_ips:
                     try:
-                        addr_infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                        dns_wait = min(2.0, max(0.25, connect_deadline - time.monotonic()))
+                        addr_infos = _resolve_system_dns(host, port, dns_wait)
                         v4_ips = []
                         v6_ips = []
                         for ai in addr_infos:
@@ -1505,26 +1767,60 @@ class DPIBypassProxy:
                 if candidate_ips:
                     _RESOLVED_IPS_CACHE.set(resolve_key, (time.time(), list(candidate_ips)))
 
+        if getattr(self, "_stopping", False):
+            return None
+
+        # 2.4 Добор альтернативных IP через DoH, когда все кэшированные адреса стали suspect
+        doh_harvester = getattr(self, "doh_harvester", None)
+        dns_failover = getattr(self, "dns_failover", None)
+        all_cached_suspect = (
+            bool(candidate_ips)
+            and not target_ip
+            and not is_plain_ip(host)
+            and health is not None
+            and (doh_harvester is not None or dns_failover is not None)
+            and all(health.status(network, host, port, ip) == 'suspect' for ip in candidate_ips)
+        )
+        if all_cached_suspect and _SUSPECT_DOH_REFRESH_CACHE.get(resolve_key) is None:
+            with _get_host_lock(host):
+                if _SUSPECT_DOH_REFRESH_CACHE.get(resolve_key) is None:
+                    _SUSPECT_DOH_REFRESH_CACHE.set(resolve_key, time.time())
+                    extra_ips = []
+                    if doh_harvester is not None:
+                        try:
+                            for hip in (doh_harvester.harvest(host) or []):
+                                if (hip and hip not in candidate_ips and hip not in extra_ips
+                                        and hip not in excluded_set and available(hip)
+                                        and not is_bogon_or_sinkhole_ip(hip)):
+                                    extra_ips.append(hip)
+                        except Exception:
+                            pass
+                    if not extra_ips and dns_failover is not None:
+                        try:
+                            for fip in (dns_failover.resolve(host) or []):
+                                if (fip and fip not in candidate_ips and fip not in extra_ips
+                                        and fip not in excluded_set and available(fip)
+                                        and not is_bogon_or_sinkhole_ip(fip)):
+                                    extra_ips.append(fip)
+                        except Exception:
+                            pass
+                    if extra_ips:
+                        candidate_ips.extend(extra_ips)
+                        _RESOLVED_IPS_CACHE.set(resolve_key, (time.time(), list(candidate_ips)))
+
         # 4. Фильтруем заведомо мёртвые / сбрасывающие IP и исключенные адреса
         raw_candidates = [ip for ip in candidate_ips if (ipv6_enabled or ":" not in ip) and not is_bogon_or_sinkhole_ip(ip)]
         candidate_ips = [ip for ip in candidate_ips if available(ip) and ip not in excluded_set and not is_bogon_or_sinkhole_ip(ip)]
 
         if is_googlevideo_host(host) and not is_plain_ip(host):
-            for a_ip in GOOGLE_VIDEO_ANYCAST_IPS:
-                if a_ip not in candidate_ips and a_ip not in excluded_set and available(a_ip):
-                    candidate_ips.append(a_ip)
+            # Шарды *.googlevideo.com не являются произвольным Anycast: подстановка чужих IP
+            # приводит к HTTP 404 Bandaid Misdirected Traffic Server вместо чистого отказа.
+            pass
         elif is_google_or_youtube_host(host) and not is_plain_ip(host):
-            h_thumb = str(host).lower().rstrip(".")
-            is_thumbnail = any(p in h_thumb for p in ("ytimg.com", "ggpht.com", "googleusercontent.com"))
             healthy_yt_anycast = [ip for ip in YOUTUBE_WEB_ANYCAST_IPS if ip not in excluded_set and available(ip)]
-            if is_thumbnail:
-                # Для хостов обложек и аватарок (ytimg.com, ggpht.com, googleusercontent.com) ставим проверенные Anycast IP в начало списка,
-                # исключая зависания на заблокированных провайдерских DNS IP (108.177.14.119, 74.125.131.198)
-                candidate_ips = healthy_yt_anycast + [ip for ip in candidate_ips if ip not in healthy_yt_anycast]
-            else:
-                for a_ip in healthy_yt_anycast:
-                    if a_ip not in candidate_ips:
-                        candidate_ips.append(a_ip)
+            for a_ip in healthy_yt_anycast:
+                if a_ip not in candidate_ips:
+                    candidate_ips.append(a_ip)
 
         h_disc = str(host).lower().strip() if host else ""
         if h_disc.startswith("[") and "]" in h_disc:
@@ -1580,7 +1876,7 @@ class DPIBypassProxy:
 
         if not candidate_ips:
             if is_googlevideo_host(host) and not is_plain_ip(host):
-                service_pool = list(GOOGLE_VIDEO_ANYCAST_IPS)
+                service_pool = []
             elif is_google_or_youtube_host(host) and not is_plain_ip(host):
                 service_pool = list(YOUTUBE_WEB_ANYCAST_IPS)
             elif (is_net_discord or is_discord_media_target) and not is_plain_ip(host):
@@ -1613,7 +1909,7 @@ class DPIBypassProxy:
                         candidate_ips.append(second_ip)
                 else:
                     return None
-            elif host not in excluded_set and not is_bogon_or_sinkhole_ip(host):
+            elif not is_googlevideo_host(host) and host not in excluded_set and not is_bogon_or_sinkhole_ip(host):
                 candidate_ips.append(host)
             else:
                 return None
@@ -1656,6 +1952,15 @@ class DPIBypassProxy:
                 proven = [ip for ip in candidate_ips if health.status(network, host, port, ip) == 'progress']
                 candidate_ips = list(dict.fromkeys(proven + [hint[0]] + candidate_ips))
 
+        if getattr(self, "_stopping", False):
+            return None
+
+        remaining_after_dns = connect_deadline - time.monotonic()
+        if remaining_after_dns <= 0:
+            conn_to = min(conn_to, 1.0)
+        else:
+            conn_to = min(conn_to, max(0.5, remaining_after_dns))
+
         # 5. Если кандидат всего один - прямое подключение
         if len(candidate_ips) == 1:
             primary_ip = candidate_ips[0]
@@ -1669,8 +1974,6 @@ class DPIBypassProxy:
                 s.settimeout(primary_to)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                 t_conn = time.time()
                 s.connect((primary_ip, port))
                 _set_socket_meta(s, primary_ip, max(0.001, time.time() - t_conn))
@@ -1714,8 +2017,6 @@ class DPIBypassProxy:
                             s_doh.settimeout(min(2.5, conn_to))
                             s_doh.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                            s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                            s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                             t_conn2 = time.time()
                             s_doh.connect((dip, port))
                             _set_socket_meta(s_doh, dip, max(0.001, time.time() - t_conn2))
@@ -1742,8 +2043,6 @@ class DPIBypassProxy:
                             s2.settimeout(conn_to)
                             s2.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             s2.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                            s2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                            s2.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                             t_conn = time.time()
                             s2.connect((fallback_ip, port))
                             _set_socket_meta(s2, fallback_ip, max(0.001, time.time() - t_conn))
@@ -1775,11 +2074,6 @@ class DPIBypassProxy:
                 if err == 0:
                     s.setblocking(True)
                     s.settimeout(self.timeout)
-                    try:
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
-                    except Exception:
-                        pass
                     _set_socket_meta(s, target_ip, max(0.001, time.time() - t_conn))
                     if is_discord_host(host):
                         _RECENT_DISCORD_IPS.set(target_ip, time.time())
@@ -1833,8 +2127,6 @@ class DPIBypassProxy:
                     ws.settimeout(self.timeout)
                     try:
                         ws.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        ws.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                        ws.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                     except Exception:
                         pass
                     info = connecting.get(ws)
@@ -1886,8 +2178,6 @@ class DPIBypassProxy:
                     ws.settimeout(self.timeout)
                     try:
                         ws.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        ws.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                        ws.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                     except Exception:
                         pass
                     info = connecting.get(ws)
@@ -1958,8 +2248,6 @@ class DPIBypassProxy:
                 s_doh.settimeout(min(2.5, conn_to))
                 s_doh.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
-                s_doh.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
                 t_conn2 = time.time()
                 s_doh.connect((dip, port))
                 _set_socket_meta(s_doh, dip, max(0.001, time.time() - t_conn2))
@@ -2121,20 +2409,14 @@ class DPIBypassProxy:
             self._safe_execute_strategy(fixed, target_sock, data, host=sni_name)
             return fixed, sni_name
 
-        # Тандем с zapret: первая попытка без десинка Flowery, чтобы не было двойного десинка.
-        # Если zapret сайт не пробил, Fast-Fallback переходит к обходу Flowery.
-        # Для Discord всегда сохраняем TLS-десинк Flowery.
+        # Тандем с zapret/zapret2: первая попытка без десинка Flowery для ВСЕХ доменов,
+        # чтобы не ломать детектор tls_client_hello в winws2 двойным десинком.
+        # Если zapret сайт не пробил, Fast-Fallback переходит к user-space обходу Flowery.
         try:
-            winws_tcp = not is_discord and is_winws_tcp_filtering_active(strict=True)
+            winws_tcp = is_winws_tcp_filtering_active(strict=True)
         except Exception:
             winws_tcp = False
         if winws_tcp:
-            target_sock.sendall(data)
-            return "direct", sni_name
-
-        if self.config.whitelist_fake_sni_record and not is_discord:
-            if self.sni_spoofer.send_with_fake_sni_desync(target_sock, data):
-                return "fake_sni_record", sni_name
             target_sock.sendall(data)
             return "direct", sni_name
 
@@ -2180,6 +2462,10 @@ class DPIBypassProxy:
 
         tried = set()
         fixed = self._fixed_strategy(host)
+        try:
+            winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
+        except Exception:
+            winws_tcp_active = False
         ipv6 = getattr(getattr(self, 'config', None), 'ipv6_mode', 'disabled') != 'disabled'
         candidates = list(dict.fromkeys(ip for ip in candidates if ip and (ipv6 or ':' not in ip)))
         next_recovery = 0.0
@@ -2197,12 +2483,15 @@ class DPIBypassProxy:
                 if recovered and recovered not in tried:
                     chosen = recovered
             for ip in (() if chosen else self.route_health.rank(network, host, port, candidates)):
-                selected = fixed or self.strategy_engine.select_strategy(
-                    host, ip=ip, is_discord=is_discord_host(host),
-                    is_youtube=is_google_or_youtube_host(host))
-                excluded = {method for address, method in tried if address == ip}
-                selected = self._strategy_after_stall(host, port, ip, selected, excluded)
-                selected = self.strategy_engine.allowed_strategy(selected)
+                if winws_tcp_active and fixed is None:
+                    selected = "direct"
+                else:
+                    selected = fixed or self.strategy_engine.select_strategy(
+                        host, ip=ip, is_discord=is_discord_host(host),
+                        is_youtube=is_google_or_youtube_host(host))
+                    excluded = {method for address, method in tried if address == ip}
+                    selected = self._strategy_after_stall(host, port, ip, selected, excluded)
+                    selected = self.strategy_engine.allowed_strategy(selected)
                 if (ip, selected) not in tried:
                     chosen = ip, selected
                     break
@@ -2244,9 +2533,25 @@ class DPIBypassProxy:
                 if active():
                     self._record_route_failure(host, port, ip, network)
                     self.route_health.record_strategy(network, host, port, ip, strategy, 'suspect')
+                    evidence = getattr(self, 'route_evidence', None)
+                    if evidence is not None and host and ip and strategy:
+                        now = time.monotonic()
+                        outcome = 'response_timeout' if reason == 'silent_drop' else 'server_error'
+                        evidence.record(Observation(
+                            RouteKey(network, host, port, ip, strategy),
+                            uuid.uuid4().hex, 'client', outcome, min(started, now), now
+                        ))
             except OSError:
                 if active():
                     self._record_route_failure(host, port, ip, network)
+                    self.route_health.record_strategy(network, host, port, ip, strategy, 'suspect')
+                    evidence = getattr(self, 'route_evidence', None)
+                    if evidence is not None and host and ip and strategy:
+                        now = time.monotonic()
+                        evidence.record(Observation(
+                            RouteKey(network, host, port, ip, strategy),
+                            uuid.uuid4().hex, 'client', 'server_error', min(started, now), now
+                        ))
             finally:
                 logger.debug('[TLS-ожидание] %s:%s ip=%s техника=%s попытка=%s '
                              'прошло=%.3fс результат=%s', host, port, ip, strategy,
@@ -2314,12 +2619,21 @@ class DPIBypassProxy:
                                                 target_port, first_packet, network,
                                                 candidates, preferred, deadline)
 
-        def failed(ip, strategy, reason):
+        def failed(ip, strategy, reason, started_at=None):
             # Таймаут/RST не устанавливает причину отказа. Учитываем его только
             # для исходной сети, хоста, порта и адреса, без штрафа всему CDN.
             self._record_route_failure(effective_host, target_port, ip, network)
             self.route_health.record_strategy(network, effective_host, target_port,
                                               ip, strategy, 'suspect')
+            evidence = getattr(self, 'route_evidence', None)
+            if evidence is not None and effective_host and ip and strategy:
+                now = time.monotonic()
+                base_started = start_time if started_at is None else started_at
+                outcome = 'response_timeout' if reason == 'silent_drop' else 'server_error'
+                evidence.record(Observation(
+                    RouteKey(network, effective_host, target_port, ip, strategy),
+                    uuid.uuid4().hex, 'client', outcome, min(base_started, now), now
+                ))
             logger.info('[TLS-повтор] %s:%s ip=%s техника=%s: %s; '
                         'сохранён локальный отказ, причина не установлена',
                         effective_host, target_port, ip, strategy, reason)
@@ -2330,6 +2644,7 @@ class DPIBypassProxy:
             wait = self._tls_probe_timeout(rtt, remaining_budget())
             if wait <= 0:
                 return 'budget_exhausted', None, 0.0
+            attempt_started = time.monotonic()
             status, response, elapsed = self._probe_socket_response(
                 sock, time.time(), rtt, strategy, probe_timeout=wait)
             logger.debug('[TLS-попытка] %s:%s ip=%s техника=%s попытка=%s '
@@ -2337,7 +2652,7 @@ class DPIBypassProxy:
                          effective_host, target_port, ip, strategy, attempt, rtt * 1000,
                          wait * 1000, elapsed, status, len(response or b''))
             if status != 'success':
-                failed(ip, strategy, status)
+                failed(ip, strategy, status, started_at=attempt_started)
             return status, response, elapsed
 
         status1, resp1, delta_ms1 = probe(current_sock, current_ip, strat1, base_rtt, 1)
@@ -2387,19 +2702,29 @@ class DPIBypassProxy:
         if skip_attempt2_fast_path and current_ip and is_dc:
             _RECENT_DISCORD_IPS.set(current_ip, time.time())
 
-        strat2 = self.strategy_engine.get_fallback_strategy(
-            effective_host,
-            failed_strategy=strat1,
-            is_youtube=is_yt,
-            is_discord=is_dc,
-            ip=current_ip,
-            is_tspu=is_tspu,
-            is_whitelisted=is_wl
-        )
-        if fixed_strategy is not None:
-            strat2 = fixed_strategy
+        try:
+            winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
+        except Exception:
+            winws_tcp_active = False
 
-        strat2 = self._strategy_after_stall(effective_host, target_port, current_ip, strat2, (strat1,))
+        if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop":
+            # При silent_drop и активном winws/winws2 не накладываем двойной user-space десинк в Попытке 2:
+            # повтор идёт в режиме direct, позволяя circular в winws2 сменить стратегию (напр. на pure multidisorder).
+            strat2 = "direct"
+        else:
+            strat2 = self.strategy_engine.get_fallback_strategy(
+                effective_host,
+                failed_strategy=strat1,
+                is_youtube=is_yt,
+                is_discord=is_dc,
+                ip=current_ip,
+                is_tspu=is_tspu,
+                is_whitelisted=is_wl
+            )
+            if fixed_strategy is not None:
+                strat2 = fixed_strategy
+
+            strat2 = self._strategy_after_stall(effective_host, target_port, current_ip, strat2, (strat1,))
 
         # Попытка 2: тот же IP, альтернативная стратегия (если не пропущена через Fast-Path)
         strat2_executed = False
@@ -2446,7 +2771,15 @@ class DPIBypassProxy:
         else:
             is_rotated_ip = bool(new_sock and new_sock is not current_sock and (is_yt or is_dc))
 
-        if is_rotated_ip:
+        try:
+            winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
+        except Exception:
+            winws_tcp_active = False
+        if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop":
+            # При silent_drop и активном winws/winws2 не накладываем двойной user-space десинк:
+            # повтор идёт в режиме direct, позволяя circular в winws2 сменить стратегию (напр. на pure multidisorder).
+            strat3 = "direct"
+        elif is_rotated_ip:
             # Сбой техники на старом адресе не исключает её на новом.
             failed_so_far = set()
             strat3 = self.strategy_engine.select_strategy(
@@ -2467,7 +2800,8 @@ class DPIBypassProxy:
         )
 
         strat3 = self.strategy_engine.allowed_strategy(fixed_strategy if fixed_strategy is not None else strat3)
-        strat3 = self._strategy_after_stall(effective_host, target_port, new_ip, strat3, failed_so_far)
+        if not (winws_tcp_active and fixed_strategy is None and status1 == "silent_drop"):
+            strat3 = self._strategy_after_stall(effective_host, target_port, new_ip, strat3, failed_so_far)
         if not self._safe_execute_strategy(strat3, new_sock, first_packet, host=effective_host):
             failed(new_ip, strat3, 'send_error')
             _safe_close_socket(new_sock)
@@ -2650,7 +2984,7 @@ class DPIBypassProxy:
                     # Не повторяем запрос: результат получит только новое подключение.
                     if self.route_recovery is recovery:
                         self._discover_tls_route(host, port, strategy, 2.5, expected_network=network)
-                if recovery.schedule(recover_next_connection):
+                if recovery.schedule(recover_next_connection, key=(network, host, port)):
                     logger.info('[Восстановление передачи] %s:%s: поиск резерва для следующего подключения', host, port)
 
         try:
@@ -2695,7 +3029,8 @@ class DPIBypassProxy:
         tls_tunnel: bool = False,
         target_port: int = 443,
         route_network: Optional[str] = None,
-        initial_response: bytes = b''
+        initial_response: bytes = b'',
+        initial_client_request: bool = False,
     ) -> None:
         """Двунаправленная надёжная пересылка трафика между клиентом и целевым сервером."""
         h_clean = (host or "").split(":")[0].lower()
@@ -2721,8 +3056,8 @@ class DPIBypassProxy:
         is_tg = is_telegram_host(host) or is_telegram_host(h_clean)
         is_long_lived = is_ws or is_tg
 
+        network = route_network if route_network is not None else getattr(getattr(self, 'strategy_engine', None), '_current_network', 'default')
         if tls_tunnel:
-            network = route_network if route_network is not None else getattr(self.strategy_engine, '_current_network', 'default')
             self._pipe_tls(client_sock, target_sock, host, strategy, target_port, is_long_lived, network,
                            initial_response=initial_response)
             return
@@ -2735,7 +3070,8 @@ class DPIBypassProxy:
             pass
 
         sockets = [client_sock, target_sock]
-        client_sent_app_data = False
+        pipe_started = time.monotonic()
+        client_sent_app_data = bool(initial_client_request)
         client_bytes_piped = 0
         server_replied_app_data = bool(got_initial_response)
         server_replied_in_pipe = False
@@ -2748,6 +3084,10 @@ class DPIBypassProxy:
         total_server_bytes = 1 if got_initial_response else 0
         last_server_byte_time = time.time()
         success_recorded = False
+        http_failure_recorded = False
+        is_http_route = strategy in ("http", "http_split") or (target_port == 80 and not tls_tunnel)
+        non_tls_strategies = ("direct", "http", "http_split")
+        evidence = getattr(self, 'route_evidence', None)
         meta_target = _get_socket_meta(target_sock)
         target_ip = meta_target.get("target_ip")
         if not target_ip:
@@ -2786,21 +3126,32 @@ class DPIBypassProxy:
                         client_closed_normally = False
                         has_socket_error = True
                         is_client_stalled_abort = True
+                        if is_http_route and target_ip and host and not http_failure_recorded:
+                            http_failure_recorded = True
+                            self._record_route_failure(host, target_port, target_ip, network)
+                            if evidence is not None and strategy:
+                                now_ev = time.monotonic()
+                                evidence.record(Observation(
+                                    RouteKey(network, host, target_port, target_ip, strategy),
+                                    uuid.uuid4().hex, "client", "response_timeout",
+                                    min(pipe_started, now_ev), now_ev,
+                                    sent_bytes=client_bytes_piped, received_bytes=total_server_bytes,
+                                ))
                         if is_discord:
                             _WORKING_IP_CACHE.pop(host, None)
                             _WORKING_IP_CACHE.pop(effective_host, None)
                             if is_discord_media:
-                                if host and strategy and strategy not in ("direct", "http"):
+                                if host and strategy and strategy not in non_tls_strategies:
                                     self.strategy_engine.record_failure(host, strategy, ip=target_ip, is_tspu=False)
                                 if target_ip:
                                     _RECENT_DISCORD_IPS.set(target_ip, time.time())
                             else:
-                                if host and strategy and strategy not in ("direct", "http"):
+                                if host and strategy and strategy not in non_tls_strategies:
                                     self.strategy_engine.record_failure(host, strategy, ip=target_ip, is_tspu=False)
                                 if target_ip:
                                     self._record_route_failure(host, target_port, target_ip)
                                     _RECENT_DISCORD_IPS.set(target_ip, time.time())
-                        elif host and strategy and strategy not in ("direct", "http"):
+                        elif host and strategy and strategy not in non_tls_strategies:
                             self.strategy_engine.record_failure(host, strategy, ip=target_ip, is_tspu=False)
                         break
                     elif not is_long_lived and not client_sent_app_data:
@@ -3090,17 +3441,35 @@ class DPIBypassProxy:
         finally:
             _safe_close_socket(client_sock)
             _safe_close_socket(target_sock)
+            if is_http_route and has_socket_error and not client_closed_normally and not http_failure_recorded and target_ip and host:
+                if not server_replied_in_pipe and not server_replied_app_data:
+                    http_failure_recorded = True
+                    self._record_route_failure(host, target_port, target_ip, network)
+                    if evidence is not None and strategy:
+                        now_ev = time.monotonic()
+                        evidence.record(Observation(
+                            RouteKey(network, host, target_port, target_ip, strategy),
+                            uuid.uuid4().hex, "client", "server_error",
+                            min(pipe_started, now_ev), now_ev,
+                            sent_bytes=client_bytes_piped, received_bytes=total_server_bytes,
+                        ))
+            if strategy in ("http", "http_split"):
+                logger.debug(
+                    '[HTTP-маршрут] %s:%s через %s, техника %s: tx=%s rx=%s, %.2f с, ошибка=%s',
+                    host, target_port, target_ip, strategy, client_bytes_piped, total_server_bytes,
+                    time.monotonic() - pipe_started, has_socket_error
+                )
             # Завершение сессии: анализ результата работы стратегии
             if has_socket_error and not client_closed_normally:
                 if not is_client_stalled_abort:
                     # Ошибка (таймаут/RST сервера) фиксируется только если клиент реально отправил запрос, а сервер так и не ответил
                     if client_sent_app_data and not server_replied_app_data and total_server_bytes == 0:
-                        if host and strategy and strategy not in ("direct", "http"):
+                        if host and strategy and strategy not in non_tls_strategies:
                             self.strategy_engine.record_failure(host, strategy, ip=target_ip, is_tspu=False)
                     elif client_sent_app_data and is_discord and not is_discord_media and total_server_bytes == 0:
                         _WORKING_IP_CACHE.pop(host, None)
                         _WORKING_IP_CACHE.pop(effective_host, None)
-                        if host and strategy and strategy not in ("direct", "http"):
+                        if host and strategy and strategy not in non_tls_strategies:
                             self.strategy_engine.record_failure(host, strategy, ip=target_ip, is_tspu=False)
                         if target_ip:
                             self._record_route_failure(host, target_port, target_ip)
@@ -3109,7 +3478,7 @@ class DPIBypassProxy:
                 # Сессия завершилась штатно или данные получены: подтверждаем успех, если не был подтвержден ранее
                 is_upload_flow = total_server_bytes > 0 and (client_bytes_piped > total_server_bytes or client_bytes_piped > 1024) and not is_error_response
                 is_discord_ready = (total_server_bytes >= 32768 or is_upload_flow or is_discord_media) if is_discord else True
-                if not success_recorded and total_server_bytes > 0 and client_sent_app_data and (is_discord_ready or (client_closed_normally and not is_discord)) and host and strategy and strategy not in ("direct", "http"):
+                if not success_recorded and total_server_bytes > 0 and client_sent_app_data and (is_discord_ready or (client_closed_normally and not is_discord)) and host and strategy and strategy not in non_tls_strategies:
                     if is_discord:
                         mark_ip_working(target_ip, host)
                     self.strategy_engine.record_success(host, strategy, ip=target_ip)

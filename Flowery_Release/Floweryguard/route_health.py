@@ -11,12 +11,27 @@ class TransferProgress:
     def __init__(self):
         self.client_bytes = 0
         self.server_bytes = 0
+        self.initial_bytes = 0
         self.last_received = 0.0
         self.client_closed_at = None
         self.first_sent = None
+        self.last_sent = None
+        self._awaiting_reply = False
+        self._awaiting_since = None
+        self._unanswered_client_bytes = 0
         self._record_header = bytearray()
         self._record_remaining = 0
         self._records_valid = True
+
+    def observe_initial(self, data):
+        """Учитывает байты начального ответа рукопожатия отдельно от server_bytes туннеля."""
+        if data:
+            self.initial_bytes += len(data)
+            self.observe_records(data)
+
+    @property
+    def total_server_bytes(self):
+        return self.initial_bytes + self.server_bytes
 
     def observe_records(self, data):
         """Считает границы TLS, сохраняя не более пяти байт заголовка."""
@@ -45,11 +60,21 @@ class TransferProgress:
         return self._records_valid and bool(self._record_header or self._record_remaining)
 
     def sent(self, count, now=0.0):
-        if self.first_sent is None and count:
-            self.first_sent = now
+        if count:
+            if self.first_sent is None:
+                self.first_sent = now
+            self.last_sent = now
+            if not self._awaiting_reply:
+                self._awaiting_reply = True
+                self._awaiting_since = now
+            self._unanswered_client_bytes += count
         self.client_bytes += count
 
     def received(self, count, now, data=None):
+        if count:
+            self._awaiting_reply = False
+            self._awaiting_since = None
+            self._unanswered_client_bytes = 0
         self.server_bytes += count
         self.last_received = now
         if data is not None:
@@ -63,16 +88,27 @@ class TransferProgress:
     def stall_window(self):
         """Ожидание ответа или незавершённой TLS-записи, а не диапазон объёма."""
         return (self.incomplete_record or
-                (0 < self.client_bytes < 32768 and self.server_bytes == 0))
+                (0 < self.client_bytes < 32768 and self.server_bytes == 0) or
+                (self._awaiting_reply and 0 < self._unanswered_client_bytes < 32768
+                 and not self.proven))
 
     def finish(self, reason, now):
         if reason == 'client_eof' and self.client_closed_at is not None:
             now = self.client_closed_at
-        waiting_since = self.last_received if self.server_bytes else self.first_sent
+        if self.incomplete_record:
+            waiting_since = self.last_received
+        elif self._awaiting_reply and self._awaiting_since is not None:
+            waiting_since = self._awaiting_since
+        else:
+            waiting_since = self.last_received if self.server_bytes else self.first_sent
         # Это повод сменить приоритет следующего соединения, а не доказательство DPI.
         # Короткие ответы и отмены не штрафуют стратегию или IP других доменов.
         if (reason in ('client_eof', 'client_reset', 'idle_timeout') and self.stall_window
                 and waiting_since is not None and now - waiting_since >= 3.0):
+            return 'suspect'
+        if (reason == 'client_reset' and not self.proven
+                and 12288 <= self.total_server_bytes < 65536
+                and self.last_received and now - self.last_received >= 3.0):
             return 'suspect'
         if reason in ('server_eof', 'server_error') and self.incomplete_record:
             return 'suspect'

@@ -26,6 +26,7 @@ try:
     from flowguard.tls_parser import (
         get_sni_offsets,
         create_tls_record_fragments,
+        create_multi_tls_record_fragments,
     )
 except ImportError:
     from Floweryguard.config import get_app_base_dir
@@ -33,6 +34,7 @@ except ImportError:
     from Floweryguard.tls_parser import (
         get_sni_offsets,
         create_tls_record_fragments,
+        create_multi_tls_record_fragments,
     )
 
 logger = get_logger("Strategy")
@@ -173,6 +175,31 @@ class StrategyExecutor:
         else:
             StrategyExecutor.multi_split(sock, data, delay)
 
+    @staticmethod
+    def multi_tls_record_frag(sock: socket.socket, data: bytes, delay: float = 0.002) -> None:
+        """Каскадная фрагментация ClientHello на 3+ валидных TLS Record с TCP-сплитом каждой записи."""
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception as e:
+            logger.debug("setsockopt TCP_NODELAY failed in multi_tls_record_frag: %s", e)
+        fragments = create_multi_tls_record_fragments(data)
+        if len(fragments) > 1:
+            for idx, frag in enumerate(fragments):
+                if len(frag) > 12:
+                    # Не отправляем голый 5-байтный заголовок TLS Record и режем запись на 2 TCP-сегмента,
+                    # чтобы stateful-парсер не склеил запись одним пакетом.
+                    mid = max(10, min(len(frag) - 1, len(frag) // 2))
+                    sock.sendall(frag[:mid])
+                    if delay > 0:
+                        time.sleep(delay)
+                    sock.sendall(frag[mid:])
+                else:
+                    sock.sendall(frag)
+                if delay > 0 and idx + 1 < len(fragments):
+                    time.sleep(delay)
+        else:
+            StrategyExecutor.combo_tlsrec_tcpsplit(sock, data, delay)
+
     # Безопасные алиасы обратной совместимости (без мутации полезной нагрузки TLS 1.3):
     dummy_record_prepend = tcp_split_sni_mid
     disoob_sni = tcp_split_sni_mid
@@ -185,6 +212,7 @@ class StrategyExecutor:
 # Доступные стратегии в порядке их эффективности (только криптографически чистые фрагментации)
 ALL_STRATEGIES = [
     "combo_tlsrec_tcpsplit",
+    "multi_tls_record_frag",
     "tcp_split_sni_mid",
     "tcp_split_sni_start",
     "multi_split",
@@ -197,6 +225,7 @@ ALL_STRATEGIES = [
 # Порядок предпочтения при равных оценках для целевых сервисов: direct — последний.
 _STABLE_ORDER = (
     "combo_tlsrec_tcpsplit",
+    "multi_tls_record_frag",
     "tcp_split_sni_mid",
     "multi_split",
     "tls_record_frag",
@@ -427,7 +456,7 @@ class ThompsonStrategySelector:
                 return self._strategy_overrides[d_clean]
         return None
 
-    def configure_allowed(self, tcp_split: bool = True, tls_record_frag: bool = True, oob_data: bool = True) -> None:
+    def configure_allowed(self, tcp_split: bool = True, tls_record_frag: bool = True) -> None:
         """Связывает тумблеры из config.ini с движком диспетчеризации стратегий."""
         allowed = set(ALL_STRATEGIES)
         if not tcp_split:
@@ -438,9 +467,8 @@ class ThompsonStrategySelector:
             allowed.discard("combo_tlsrec_tcpsplit")
         if not tls_record_frag:
             allowed.discard("tls_record_frag")
+            allowed.discard("multi_tls_record_frag")
             allowed.discard("combo_tlsrec_tcpsplit")
-        if not oob_data:
-            allowed.discard("disoob_sni")
         with self._lock:
             self._allowed_strategies = allowed
 
@@ -495,7 +523,9 @@ class ThompsonStrategySelector:
                                 pass
 
                 # 1. Проверяем наличие структурированных метаданных v2
-                if isinstance(meta, dict) and meta.get("networks"):
+                loaded_v2_networks = False
+                if isinstance(meta, dict) and isinstance(meta.get("networks"), dict) and meta["networks"]:
+                    loaded_v2_networks = True
                     for net, domains in meta["networks"].items():
                         if isinstance(domains, dict):
                             self._scores.setdefault(net, {})
@@ -517,17 +547,20 @@ class ThompsonStrategySelector:
                                             if isinstance(ab, list) and len(ab) == 2 and s in ALL_STRATEGIES
                                         }
 
-                # 2. Обратная совместимость: импортируем корневые домены в default пул
-                default_dict = self._scores.setdefault("default", {})
-                for domain, strats in data.items():
-                    if domain == "_metadata":
-                        continue
-                    if isinstance(strats, dict):
-                        d_scores = {}
-                        for s_name, ab in strats.items():
-                            if isinstance(ab, list) and len(ab) == 2 and s_name in ALL_STRATEGIES:
-                                d_scores[s_name] = [max(0.5, float(ab[0]) * decay), min(12.0, max(0.1, float(ab[1]) * decay))]
-                        default_dict[domain] = d_scores
+                # 2. Обратная совместимость (только для v1 файлов без _metadata.networks):
+                # иначе плоская проекция активной сети перезаписывает self._scores["default"].
+                if not loaded_v2_networks:
+                    default_dict = self._scores.setdefault("default", {})
+                    for domain, strats in data.items():
+                        if domain == "_metadata":
+                            continue
+                        if isinstance(strats, dict) and strats:
+                            d_scores = {}
+                            for s_name, ab in strats.items():
+                                if isinstance(ab, list) and len(ab) == 2 and s_name in ALL_STRATEGIES:
+                                    d_scores[s_name] = [max(0.5, float(ab[0]) * decay), min(12.0, max(0.1, float(ab[1]) * decay))]
+                            if d_scores:
+                                default_dict[domain] = d_scores
                 self._trim_capacity_locked()
         except Exception as e:
             logger.warning("Failed to load strategy scores from %s: %s", self.cache_file, e)
@@ -559,11 +592,13 @@ class ThompsonStrategySelector:
             if not force and (now - self._last_save < 15.0):
                 return
 
-            # Формируем плоскую проекцию текущей/дефолтной сети для полной обратной совместимости
+            # Формируем плоскую проекцию default (или активной сети, если default пуст) для обратной совместимости v1
             snapshot = {}
             active_net = self._current_network
-            primary_net_scores = self._scores.get(active_net) or self._scores.get("default", {})
+            primary_net_scores = self._scores.get("default") or self._scores.get(active_net, {})
             for d, strats in primary_net_scores.items():
+                if d == "default" and not strats:
+                    continue
                 snapshot[d] = {s: list(ab) for s, ab in strats.items()}
 
             # Полные контекстные метаданные
@@ -645,12 +680,16 @@ class ThompsonStrategySelector:
         cluster = classify_cdn_cluster(domain_key)
         net = self._current_network
 
-        # 1. Проверяем накопленные знания по этому кластеру в активной или default сети
+        # 1. Проверяем накопленные реальные наблюдения по этому кластеру (исключаем базовый [1.0, 1.0])
         cluster_data = None
         for n in (net, "default"):
             if n in self._cluster_scores and cluster in self._cluster_scores[n]:
                 cand = self._cluster_scores[n][cluster]
-                if sum(ab[0] + ab[1] for ab in cand.values()) >= 8.0:
+                observed_mass = sum(
+                    max(0.0, float(ab[0]) - 1.0) + max(0.0, float(ab[1]) - 1.0)
+                    for ab in cand.values()
+                )
+                if observed_mass >= 6.0:
                     cluster_data = cand
                     break
 
@@ -672,20 +711,6 @@ class ThompsonStrategySelector:
         )
         is_tracker = any(t in d_lower for t in ("rutracker", "nnmclub", "rutor", "kinozal", "t-ru.org"))
         is_major_blocked = any(b in d_lower for b in MAJOR_BLOCKED_PATTERNS)
-
-        if cluster_data:
-            # Transfer Learning: наследуем прогретые веса кластера со сглаживанием
-            scores = {}
-            for s in ALL_STRATEGIES:
-                c_ab = cluster_data.get(s, [1.0, 3.0])
-                a = max(0.5, c_ab[0] * 0.4)
-                b = max(0.5, c_ab[1] * 0.4)
-                if a + b > 10.0:
-                    scale = 10.0 / (a + b)
-                    a = max(0.5, a * scale)
-                    b = max(0.5, b * scale)
-                scores[s] = [a, b]
-            return scores
 
         # 2. Экспертные стартовые априорные распределения (Priors)
         # B1: Слабые начальные априорные веса (alpha + beta <= 10) для быстрой адаптации MAB
@@ -747,6 +772,23 @@ class ThompsonStrategySelector:
             scores["tls_record_frag"] = [2.0, 3.0]
             scores["direct"] = [1.0, 4.0]
             scores["boringssl_split"] = [1.0, 5.0]
+
+        # 3. Transfer Learning: переносим ТОЛЬКО реально наблюдавшиеся стратегии кластера,
+        # не затирая априорные приоритеты остальных стратегий плоским [0.4, 0.4].
+        if cluster_data:
+            for s in ALL_STRATEGIES:
+                c_ab = cluster_data.get(s)
+                if not c_ab or len(c_ab) != 2:
+                    continue
+                if abs(float(c_ab[0]) - 1.0) + abs(float(c_ab[1]) - 1.0) <= 0.01:
+                    continue
+                a = max(0.5, float(c_ab[0]) * 0.4)
+                b = max(0.5, float(c_ab[1]) * 0.4)
+                if a + b > 10.0:
+                    scale = 10.0 / (a + b)
+                    a = max(0.5, a * scale)
+                    b = max(0.5, b * scale)
+                scores[s] = [a, b]
 
         return scores
 
@@ -956,20 +998,19 @@ class ThompsonStrategySelector:
         return max(valid, key=expected)
 
     def get_scores_for_key(self, host: str, ip: Optional[str] = None) -> Optional[Dict[str, List[float]]]:
-        """Возвращает текущие веса стратегий для хоста/подсети с учетом активной сети."""
+        """Возвращает копию текущих весов стратегий для хоста/подсети с учетом активной сети."""
         key = self._get_composite_key(host, ip)
         domain = self._get_domain_key(host)
         with self._lock:
             net_scores = self._scores.get(self._current_network, {})
-            if key in net_scores:
-                return net_scores[key]
-            if "default" in self._scores and key in self._scores["default"]:
-                return self._scores["default"][key]
-            if key != domain:
-                if domain in net_scores:
-                    return net_scores[domain]
-                if "default" in self._scores and domain in self._scores["default"]:
-                    return self._scores["default"][domain]
+            for source, lookup in (
+                (net_scores, key),
+                (self._scores.get("default", {}), key),
+                (net_scores, domain) if key != domain else ({}, None),
+                (self._scores.get("default", {}), domain) if key != domain else ({}, None),
+            ):
+                if lookup is not None and lookup in source:
+                    return {s: list(ab) for s, ab in source[lookup].items()}
         return None
 
     def soften_calibration_priors(self, factor: float = 0.75) -> None:
@@ -1210,6 +1251,7 @@ STRATEGY_DISPATCH: Dict[str, Callable[[socket.socket, bytes, float], None]] = {
     "tls_padding_split": StrategyExecutor.tls_padding_split,
     "multi_split": StrategyExecutor.multi_split,
     "tls_record_frag": StrategyExecutor.tls_record_frag,
+    "multi_tls_record_frag": StrategyExecutor.multi_tls_record_frag,
     "combo_tlsrec_tcpsplit": StrategyExecutor.combo_tlsrec_tcpsplit,
     "dummy_record_prepend": StrategyExecutor.dummy_record_prepend,
     "disoob_sni": StrategyExecutor.disoob_sni,

@@ -4,15 +4,18 @@
 
 import sys
 import os
+import json
+import uuid
+import tempfile
 import ctypes
 import subprocess  # noqa: F401 — точка подмены в тестах
 import winreg
 from typing import Optional, Tuple, List, Dict
 
 try:
-    from Floweryguard.logger import get_logger
-except ImportError:
     from flowguard.logger import get_logger
+except ImportError:
+    from Floweryguard.logger import get_logger
 from flowguard.syscmd import run_command, succeeded
 
 logger = get_logger("TTL")
@@ -20,6 +23,46 @@ logger = get_logger("TTL")
 TCPIP_PARAMS_KEY = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
 TCPIP6_PARAMS_KEY = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters"
 DEFAULT_WINDOWS_TTL = 128
+
+
+def default_net_state_backup_path() -> str:
+    """Путь к персистентному снапшоту исходных значений TTL/MTU для отката после сбоев."""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return os.path.join(base, "Flowery", "net_state_backup.json")
+
+
+def _load_net_state_backup(path: str) -> Dict:
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.debug("Ошибка чтения снапшота %s: %s", path, e)
+    return {}
+
+
+def _save_net_state_section(path: str, section: str, payload: Optional[Dict]) -> None:
+    """Атомарно обновляет или удаляет секцию в файле снапшота состояния сети."""
+    try:
+        data = _load_net_state_backup(path)
+        if payload is None:
+            if section not in data:
+                return
+            data.pop(section, None)
+        else:
+            data[section] = payload
+        if not data:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        logger.debug("Ошибка сохранения снапшота %s: %s", path, e)
 
 
 def is_admin() -> bool:
@@ -101,9 +144,10 @@ def check_admin_or_elevate(auto_elevate: bool = True) -> bool:
 class TTLManager:
     """Класс управления TTL и TCP Timestamps."""
 
-    def __init__(self, target_ttl: int = 65, enable_timestamps: bool = True):
+    def __init__(self, target_ttl: int = 65, enable_timestamps: bool = True, state_file: Optional[str] = None):
         self.target_ttl = target_ttl
         self.enable_timestamps = enable_timestamps
+        self.state_file = state_file or default_net_state_backup_path()
         self.original_ttl_v4: Optional[int] = None
         self.original_ttl_v6: Optional[int] = None
         self._applied = False
@@ -143,6 +187,11 @@ class TTLManager:
         try:
             if not self._applied:
                 self.original_ttl_v4, self.original_ttl_v6 = self.get_current_ttl()
+                _save_net_state_section(self.state_file, "ttl", {
+                    "original_ttl_v4": self.original_ttl_v4,
+                    "original_ttl_v6": self.original_ttl_v6,
+                    "timestamps_applied": bool(self.enable_timestamps),
+                })
             logger.info(f"Текущие значения TTL: IPv4={self.original_ttl_v4}, IPv6={self.original_ttl_v6}")
 
             with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, TCPIP_PARAMS_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -167,11 +216,23 @@ class TTLManager:
             print(f"[!] Ошибка установки TTL в реестре: {e}")
             return False
 
-    def restore_ttl(self) -> bool:
-        """Восстанавливает исходные значения TTL."""
-        if not self._applied or not is_admin():
+    def restore_ttl(self, force: bool = False) -> bool:
+        """Восстанавливает исходные значения TTL и TCP timestamps (в т.ч. из снапшота при force=True)."""
+        if (not self._applied and not force) or not is_admin():
             logger.debug("restore_ttl: пропуск (не было применено или нет прав админа)")
             return False
+
+        timestamps_applied = bool(self.enable_timestamps and self._applied)
+        if not self._applied and force:
+            backup = _load_net_state_backup(self.state_file).get("ttl")
+            if isinstance(backup, dict):
+                self.original_ttl_v4 = backup.get("original_ttl_v4")
+                self.original_ttl_v6 = backup.get("original_ttl_v6")
+                timestamps_applied = bool(backup.get("timestamps_applied", False))
+            else:
+                self.original_ttl_v4 = None
+                self.original_ttl_v6 = None
+                timestamps_applied = True
 
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, TCPIP_PARAMS_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -203,7 +264,12 @@ class TTLManager:
             except Exception as e:
                 logger.debug(f"Ошибка доступа к ветке IPv6 параметров реестра: {e}")
 
+            if timestamps_applied:
+                res = run_command(["netsh", "interface", "tcp", "set", "global", "timestamps=default"])
+                logger.info(f"Откат TCP Timestamps: exit_code={res.returncode if res is not None else 'timeout'}")
+
             self._applied = False
+            _save_net_state_section(self.state_file, "ttl", None)
             return True
         except Exception as e:
             logger.error(f"Ошибка восстановления TTL: {e}")
@@ -247,8 +313,9 @@ class MTUManager:
     и потерь пакетов при мобильной раздаче интернета (GTP/CGNAT tunnels).
     """
 
-    def __init__(self, target_mtu: int = 1380):
+    def __init__(self, target_mtu: int = 1380, state_file: Optional[str] = None):
         self.target_mtu = target_mtu
+        self.state_file = state_file or default_net_state_backup_path()
         self.original_mtus: Dict[str, int] = {}
         self.original_mtus_v6: Dict[str, int] = {}
         self._applied = False
@@ -436,12 +503,26 @@ class MTUManager:
                         self.original_mtus_v6.pop(name, None)
 
         self._applied = bool(self.original_mtus)
+        if self._applied:
+            _save_net_state_section(getattr(self, "state_file", default_net_state_backup_path()), "mtu", {
+                "original_mtus": dict(self.original_mtus),
+                "original_mtus_v6": dict(self.original_mtus_v6),
+            })
         return success
 
-    def restore_mtu(self) -> bool:
-        """Восстанавливает исходный MTU для модифицированных интерфейсов."""
-        if not self._applied or sys.platform != "win32" or not is_admin():
-            logger.debug("restore_mtu: пропуск (не было применено или нет прав админа)")
+    def restore_mtu(self, force: bool = False) -> bool:
+        """Восстанавливает исходный MTU для модифицированных интерфейсов (в т.ч. из снапшота при force=True)."""
+        if sys.platform != "win32" or not is_admin():
+            logger.debug("restore_mtu: пропуск (не Windows или нет прав админа)")
+            return False
+        state_file = getattr(self, "state_file", default_net_state_backup_path())
+        if not self._applied and force and not self.original_mtus:
+            backup = _load_net_state_backup(state_file).get("mtu")
+            if isinstance(backup, dict) and isinstance(backup.get("original_mtus"), dict):
+                self.original_mtus = dict(backup["original_mtus"])
+                self.original_mtus_v6 = dict(backup.get("original_mtus_v6") or {})
+        if not self.original_mtus:
+            logger.debug("restore_mtu: пропуск (не было применено и снапшот отсутствует)")
             return False
 
         all_ok = True
@@ -462,4 +543,11 @@ class MTUManager:
                 logger.warning(f"MTU интерфейса '{name}' не восстановлен; снимок сохранён для повторной попытки")
 
         self._applied = bool(self.original_mtus)
+        if self._applied:
+            _save_net_state_section(state_file, "mtu", {
+                "original_mtus": dict(self.original_mtus),
+                "original_mtus_v6": dict(self.original_mtus_v6),
+            })
+        else:
+            _save_net_state_section(state_file, "mtu", None)
         return all_ok

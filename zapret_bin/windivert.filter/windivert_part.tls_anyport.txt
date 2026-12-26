@@ -1,0 +1,2 @@
+  outbound and tcp.PayloadLength>=16 and
+  tcp.Payload[0]=0x16 and tcp.Payload[1]=0x03

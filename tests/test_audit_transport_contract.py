@@ -81,16 +81,18 @@ class TestAuditTransport(unittest.TestCase):
         self.assertEqual(client.recv.call_count, 2)
         self.assertEqual(proxy._handshake_with_fast_fallback.call_args.args[-1], b'PING\n')
 
-    def test_failed_fake_sni_still_sends_real_hello(self):
+    def test_client_hello_preserves_payload_without_fake_sni_record(self):
         proxy = self.make_proxy()
-        proxy.config.set_override('fake_sni_record', True)
         proxy.sni_spoofer = Mock()
-        proxy.sni_spoofer.send_with_fake_sni_desync.return_value = False
         proxy.strategy_engine = Mock()
         proxy.strategy_engine.get_user_override.return_value = None
+        proxy.strategy_engine.select_strategy.return_value = 'direct'
+        proxy.strategy_engine.allowed_strategy.side_effect = lambda s: s
         hello = build_fake_client_hello('example.com')
         upstream = Mock()
         with patch('flowguard.proxy.is_winws_tcp_filtering_active', return_value=False):
             strategy, host = proxy._send_tls_client_hello_with_bypass(upstream, hello, 'example.com')
-        upstream.sendall.assert_called_once_with(hello)
+        proxy.sni_spoofer.send_with_fake_sni_desync.assert_not_called()
+        sent = b''.join(call.args[0] for call in upstream.sendall.call_args_list)
+        self.assertEqual(sent, hello)
         self.assertEqual(strategy, 'direct')

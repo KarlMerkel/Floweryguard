@@ -53,6 +53,8 @@ class PowerWatchdog:
         self._last_mono_time = time.monotonic()
         self._in_suspend = False
         self.recoveries_count = 0
+        self._voice_restart_attempts = 0
+        self._max_voice_restarts = 2
 
     def start(self) -> None:
         """Запускает фоновый сторожевой поток мониторинга питания и сетевого стека."""
@@ -329,3 +331,47 @@ class PowerWatchdog:
                                 with self._operation_lock:
                                     if not self._stop_event.is_set() and self.app._is_active:
                                         self.app.proxy_mgr.ensure_active()
+
+                    # Контроль падения управляемого winws2/winws с мягкой деградацией в режим proxy
+                    if cfg and getattr(cfg, "discord_voice_udp", True):
+                        vh = getattr(self.app, "packet_engine", None) or getattr(self.app, "voice_helper", None)
+                        if (vh is not None and getattr(vh, "managed_by_us", False)
+                                and getattr(vh, "process", None) is not None
+                                and vh.process.poll() is not None):
+                            self._handle_voice_helper_crash(vh)
+
+    def _handle_voice_helper_crash(self, vh: Any) -> None:
+        """Пытается перезапустить упавший winws2/winws; при исчерпании попыток переходит в proxy-режим."""
+        with self._operation_lock:
+            if self._stop_event.is_set() or not getattr(self.app, "_is_active", False):
+                return
+            if self._voice_restart_attempts < self._max_voice_restarts:
+                self._voice_restart_attempts += 1
+                logger.warning(
+                    "[PowerWatchdog] Помощник WinDivert (winws/winws2) завершился; "
+                    "попытка перезапуска %d/%d",
+                    self._voice_restart_attempts, self._max_voice_restarts,
+                )
+                try:
+                    if vh.start():
+                        logger.info("[PowerWatchdog] Помощник WinDivert успешно перезапущен.")
+                        return
+                except Exception as exc:
+                    logger.error("[PowerWatchdog] Ошибка перезапуска WinDivert: %s", exc)
+            # Деградация в автономный режим proxy без драйвера (HVCI / антивирус / античит)
+            logger.warning(
+                "[PowerWatchdog] Переход в автономный режим proxy без драйвера WinDivert "
+                "(исчерпаны попытки запуска winws/winws2)."
+            )
+            vh.mode = "proxy"
+            vh.tcp_desync = False
+            vh.managed_by_us = False
+            vh.process = None
+            from flowguard.packet_engine import invalidate_tcp_status_cache
+            invalidate_tcp_status_cache()
+            try:
+                from flowguard.voice_helper import is_winws_tcp_filtering_active
+                is_winws_tcp_filtering_active(voice_helper=vh, force_refresh=True, strict=True)
+                is_winws_tcp_filtering_active(voice_helper=vh, force_refresh=True, strict=False)
+            except Exception as exc:
+                logger.debug("[PowerWatchdog] Не удалось сбросить кэш winws TCP: %s", exc)

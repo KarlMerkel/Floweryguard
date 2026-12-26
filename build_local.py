@@ -1,4 +1,4 @@
-"""Сборка локального комплекта v1.4.0-dev.5; ничего не публикует и не меняет настройки."""
+"""Сборка локального комплекта v1.4.0; ничего не публикует и не меняет настройки."""
 
 import argparse
 import hashlib
@@ -17,8 +17,9 @@ def build_inputs(root):
         paths.extend((root / folder).glob('*.py'))
     paths.extend(root / 'packaging' / name for name in
                  ('config.ini', 'network_profiles.json', 'hosts.txt', 'version_info.txt'))
-    paths.extend(path for path in (root / 'zapret_bin').iterdir()
-                 if path.suffix.lower() in ('.exe', '.dll', '.sys', '.bin'))
+    zapret_exts = ('.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt')
+    paths.extend(path for path in (root / 'zapret_bin').rglob('*')
+                 if path.is_file() and path.suffix.lower() in zapret_exts)
     return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
@@ -29,7 +30,7 @@ def main():
     parser.add_argument('--package-dir', type=Path, help='Отдельная папка комплекта, если прежний EXE запущен')
     args = parser.parse_args()
     dist = root / 'dist'
-    package = (args.package_dir or dist / 'Flowery-v1.4.0-dev.5-portable').resolve()
+    package = (args.package_dir or dist / 'Flowery-v1.4.0-portable').resolve()
     env = os.environ.copy()
     env['FLOWERY_HOME'] = str(root / 'build/user-data')
     env['PYTHONIOENCODING'] = 'utf-8'
@@ -48,14 +49,24 @@ def main():
     shutil.copy2(dist / 'Flowery.exe', package / 'Flowery.exe')
     for name in ('start.bat', 'menu.bat', 'test.bat', 'whitelist.txt'):
         shutil.copy2(root / name, package / name)
-    shutil.copy2(root / 'packaging/DEVELOPMENT_README.md', package / 'README.md')
+    shutil.copy2(root / 'packaging/PORTABLE_README.md', package / 'README.md')
     # При повторной сборке сохраняем параметры уже протестированного комплекта.
     for name in ('config.ini', 'network_profiles.json', 'hosts.txt'):
         if not (package / name).exists():
             shutil.copy2(root / 'packaging' / name, package / name)
+    # Копируем zapret_bin/ рядом с Flowery.exe (снижает число AV-триггеров от распаковки в _MEI*).
+    zapret_exts = ('.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt')
+    pkg_zb = package / 'zapret_bin'
+    if pkg_zb.exists():
+        shutil.rmtree(pkg_zb)
+    for src_file in sorted((root / 'zapret_bin').rglob('*')):
+        if src_file.is_file() and src_file.suffix.lower() in zapret_exts:
+            dst_file = pkg_zb / src_file.relative_to(root / 'zapret_bin')
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
     digest = hashlib.sha256((package / 'Flowery.exe').read_bytes()).hexdigest()
     import PyInstaller
-    info = json.dumps({'version': '1.4.0-dev.5', 'exe_sha256': digest,
+    info = json.dumps({'version': '1.4.0', 'exe_sha256': digest,
                        'python': sys.version, 'pyinstaller': PyInstaller.__version__,
                        'inputs': inputs}, indent=2, ensure_ascii=False) + '\n'
     for target in (dist, package):

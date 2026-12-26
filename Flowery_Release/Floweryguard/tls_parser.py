@@ -111,8 +111,66 @@ def is_tls_client_hello(data: bytes) -> bool:
     return True
 
 
+def _extract_handshake_records(data: bytes):
+    """Извлекает последовательные TLS Handshake records (0x16) и их логическое отображение.
+
+    Возвращает кортеж (records, handshake_payload), где records — список словарей:
+    {'rec_start', 'payload_start', 'payload_end', 'logical_start', 'logical_end', 'version'}.
+    """
+    records = []
+    payload_parts = []
+    offset = 0
+    logical_offset = 0
+    while offset + 5 <= len(data) and data[offset] == 0x16:
+        version = data[offset + 1:offset + 3]
+        if version[0] != 3 or version[1] > 4:
+            break
+        rec_len = struct.unpack("!H", data[offset + 3:offset + 5])[0]
+        if rec_len == 0 or rec_len > 18432:
+            break
+        p_start = offset + 5
+        p_end = p_start + rec_len
+        if p_end > len(data):
+            # Усечённая запись — сохраняем доступную часть для best-effort поиска SNI
+            avail_end = len(data)
+            avail_len = avail_end - p_start
+            if avail_len > 0:
+                records.append({
+                    "rec_start": offset,
+                    "payload_start": p_start,
+                    "payload_end": avail_end,
+                    "logical_start": logical_offset,
+                    "logical_end": logical_offset + avail_len,
+                    "version": version,
+                    "complete": False,
+                })
+                payload_parts.append(data[p_start:avail_end])
+            break
+        records.append({
+            "rec_start": offset,
+            "payload_start": p_start,
+            "payload_end": p_end,
+            "logical_start": logical_offset,
+            "logical_end": logical_offset + rec_len,
+            "version": version,
+            "complete": True,
+        })
+        payload_parts.append(data[p_start:p_end])
+        offset = p_end
+        logical_offset += rec_len
+    return records, b"".join(payload_parts)
+
+
+def _logical_to_physical(records, logical_pos: int) -> Optional[int]:
+    """Переводит смещение внутри склеенного handshake payload в физическое смещение в data."""
+    for rec in records:
+        if rec["logical_start"] <= logical_pos < rec["logical_end"]:
+            return rec["payload_start"] + (logical_pos - rec["logical_start"])
+    return None
+
+
 def parse_sni(data: bytes) -> Optional[Tuple[str, int, int]]:
-    """Извлекает SNI (Server Name Indication) из пакета ClientHello.
+    """Извлекает SNI (Server Name Indication) из пакета ClientHello (в т.ч. multi-record).
     
     Возвращает кортеж: (hostname, start_pos_in_data, length_of_sni)
     или None, если SNI не найден.
@@ -121,45 +179,48 @@ def parse_sni(data: bytes) -> Optional[Tuple[str, int, int]]:
         return None
 
     try:
-        # TLS Record Header (5 байт)
-        # data[0]: 0x16, data[1:3]: version, data[3:5]: record_length
-        pos = 43
-        if pos >= len(data):
+        records, hs_data = _extract_handshake_records(data)
+        if not records or len(hs_data) < 39 or hs_data[0] != 0x01:
+            return None
+
+        # Handshake Header (4 байта) + Client Version (2 байта) + Random (32 байта) = 38 байт
+        pos = 38
+        if pos >= len(hs_data):
             return None
 
         # Session ID
-        session_id_len = data[pos]
+        session_id_len = hs_data[pos]
         pos += 1 + session_id_len
-        if pos + 2 > len(data):
+        if pos + 2 > len(hs_data):
             return None
 
         # Cipher Suites
-        cipher_suites_len = struct.unpack("!H", data[pos:pos + 2])[0]
+        cipher_suites_len = struct.unpack("!H", hs_data[pos:pos + 2])[0]
         pos += 2 + cipher_suites_len
-        if pos >= len(data):
+        if pos >= len(hs_data):
             return None
 
         # Compression Methods
-        comp_methods_len = data[pos]
+        comp_methods_len = hs_data[pos]
         pos += 1 + comp_methods_len
-        if pos + 2 > len(data):
+        if pos + 2 > len(hs_data):
             return None
 
         # Extensions
-        extensions_len = struct.unpack("!H", data[pos:pos + 2])[0]
+        extensions_len = struct.unpack("!H", hs_data[pos:pos + 2])[0]
         pos += 2
-        ext_end = min(pos + extensions_len, len(data))
+        ext_end = min(pos + extensions_len, len(hs_data))
 
         while pos + 4 <= ext_end:
-            ext_type = struct.unpack("!H", data[pos:pos + 2])[0]
-            ext_data_len = struct.unpack("!H", data[pos + 2:pos + 4])[0]
+            ext_type = struct.unpack("!H", hs_data[pos:pos + 2])[0]
+            ext_data_len = struct.unpack("!H", hs_data[pos + 2:pos + 4])[0]
             pos += 4
 
             if pos + ext_data_len > ext_end:
                 return None
 
             if ext_type == 0x0000:  # Server Name Extension (SNI)
-                sni_data = data[pos:pos + ext_data_len]
+                sni_data = hs_data[pos:pos + ext_data_len]
                 if len(sni_data) < 5:
                     return None
                 sn_type = sni_data[2]
@@ -169,14 +230,19 @@ def parse_sni(data: bytes) -> Optional[Tuple[str, int, int]]:
                         return None
                     host_start = pos + 5
                     if host_start + name_len <= ext_end:
-                        host_bytes = data[host_start:host_start + name_len]
+                        host_bytes = hs_data[host_start:host_start + name_len]
+                        phys_start = _logical_to_physical(records, host_start)
+                        phys_last = _logical_to_physical(records, host_start + name_len - 1) if name_len > 0 else phys_start
+                        if phys_start is None or phys_last is None:
+                            return None
+                        phys_len = (phys_last - phys_start + 1) if name_len > 0 else 0
                         try:
                             hostname = host_bytes.decode("idna")
-                            return (hostname, host_start, name_len)
+                            return (hostname, phys_start, phys_len)
                         except Exception:
                             try:
                                 hostname = host_bytes.decode("utf-8", errors="replace")
-                                return (hostname, host_start, name_len)
+                                return (hostname, phys_start, phys_len)
                             except Exception:
                                 return None
             pos += ext_data_len
@@ -249,7 +315,7 @@ def randomize_sni_case(data: bytes) -> bytes:
 
 
 def create_tls_record_fragments(data: bytes, split_offset: Optional[int] = None) -> List[bytes]:
-    """Разбивает один ClientHello TLS Record на два валидных TLS Record.
+    """Разбивает ClientHello TLS Record на валидные TLS Record (включая multi-record ClientHello).
     
     Каждый фрагмент получает собственный корректный 5-байтный заголовок TLS Record.
     Это техника TLS Record Fragmentation (известная по ByeDPI и zapret tpws).
@@ -257,92 +323,114 @@ def create_tls_record_fragments(data: bytes, split_offset: Optional[int] = None)
     if not is_tls_client_hello(data) or len(data) < 10:
         return [data]
 
-    rec_len = struct.unpack("!H", data[3:5])[0]
-    total_rec_len = 5 + rec_len
-    if len(data) < total_rec_len:
+    records, _ = _extract_handshake_records(data)
+    if not records or not records[0]["complete"]:
         return [data]
 
-    rec_version = data[1:3]
-    payload = data[5:total_rec_len]
-    tail = data[total_rec_len:]
+    # Многозаписный ClientHello (например, постквантовый X25519MLKEM768 >1460 Б)
+    complete_records = []
+    for rec in records:
+        if not rec["complete"]:
+            break
+        complete_records.append(rec)
 
     if split_offset is None:
         offsets = get_sni_offsets(data)
-        if offsets:
-            split_point = max(1, min(offsets[1] - 5, len(payload) - 1))
-        else:
-            split_point = min(40, len(payload) // 2)
+        target_phys = offsets[1] if offsets else (
+            complete_records[0]["payload_start"] + min(40, (complete_records[0]["payload_end"] - complete_records[0]["payload_start"]) // 2)
+        )
     else:
-        split_point = max(1, min(split_offset - 5, len(payload) - 1))
+        target_phys = split_offset
 
+    if len(complete_records) == 1:
+        rec = complete_records[0]
+        rec_version = rec["version"]
+        payload = data[rec["payload_start"]:rec["payload_end"]]
+        tail = data[rec["payload_end"]:]
+        split_point = max(1, min(target_phys - rec["payload_start"], len(payload) - 1))
+        if split_point <= 0 or split_point >= len(payload):
+            return [data]
+        payload1 = payload[:split_point]
+        payload2 = payload[split_point:]
+        rec1 = b"\x16" + rec_version + struct.pack("!H", len(payload1)) + payload1
+        rec2 = b"\x16" + rec_version + struct.pack("!H", len(payload2)) + payload2
+        if tail:
+            return [rec1, rec2 + tail]
+        return [rec1, rec2]
+
+    # Находим запись, внутрь которой попадает target_phys, и разрезаем именно её,
+    # сохраняя предыдущие записи и хвост без изменений.
+    target_idx = 0
+    for idx, rec in enumerate(complete_records):
+        if rec["payload_start"] < target_phys < rec["payload_end"]:
+            target_idx = idx
+            break
+    rec = complete_records[target_idx]
+    payload = data[rec["payload_start"]:rec["payload_end"]]
+    split_point = max(1, min(target_phys - rec["payload_start"], len(payload) - 1))
     if split_point <= 0 or split_point >= len(payload):
         return [data]
-
-    payload1 = payload[:split_point]
-    payload2 = payload[split_point:]
-
-    rec1 = b"\x16" + rec_version + struct.pack("!H", len(payload1)) + payload1
-    rec2 = b"\x16" + rec_version + struct.pack("!H", len(payload2)) + payload2
-
-    if tail:
-        return [rec1, rec2 + tail]
-    return [rec1, rec2]
+    prefix = data[:rec["rec_start"]]
+    tail = data[rec["payload_end"]:]
+    rec1 = b"\x16" + rec["version"] + struct.pack("!H", split_point) + payload[:split_point]
+    rec2 = b"\x16" + rec["version"] + struct.pack("!H", len(payload) - split_point) + payload[split_point:]
+    part1 = prefix + rec1
+    part2 = rec2 + tail
+    return [part1, part2]
 
 
 def create_multi_tls_record_fragments(data: bytes, split_offsets: Optional[List[int]] = None) -> List[bytes]:
-    """Разбивает один ClientHello на N валидных TLS Record (каскадная фрагментация).
+    """Разбивает ClientHello на N валидных TLS Record (каскадная фрагментация, в т.ч. multi-record).
     
     Каждый срез получает стандартный TLS Record Header (RFC 5246/8446).
     """
     if not is_tls_client_hello(data) or len(data) < 15:
         return [data]
 
-    rec_len = struct.unpack("!H", data[3:5])[0]
-    total_rec_len = 5 + rec_len
-    if len(data) < total_rec_len:
+    records_info, _ = _extract_handshake_records(data)
+    complete_records = []
+    for rec in records_info:
+        if not rec["complete"]:
+            break
+        complete_records.append(rec)
+    if not complete_records:
         return [data]
-
-    rec_version = data[1:3]
-    payload = data[5:total_rec_len]
-    tail = data[total_rec_len:]
-    payload_len = len(payload)
 
     if not split_offsets:
-        # Автоматические точки разбиения: SNI-start, SNI-mid, если найдены
         offsets = get_sni_offsets(data)
         if offsets:
-            start, mid, _ = offsets
-            points = [start - 5, mid - 5]
+            raw_points = [offsets[0], offsets[1]]
         else:
-            points = [payload_len // 3, (2 * payload_len) // 3]
+            p0 = complete_records[0]["payload_start"]
+            plen = complete_records[0]["payload_end"] - p0
+            raw_points = [p0 + plen // 3, p0 + (2 * plen) // 3]
     else:
-        # Преобразуем смещения пакета в смещения payload (минус 5 байт заголовка)
-        points = [max(1, min(p - 5 if p > 5 else p, payload_len - 1)) for p in split_offsets]
+        raw_points = [p if p > 5 else p + 5 for p in split_offsets]
 
-    # Сортируем и удаляем дубликаты
-    sorted_points = sorted(list(set(points)))
-    valid_points = [p for p in sorted_points if 0 < p < payload_len]
+    result: List[bytes] = []
+    for rec in complete_records:
+        p_start = rec["payload_start"]
+        p_end = rec["payload_end"]
+        payload = data[p_start:p_end]
+        cuts = sorted({p - p_start for p in raw_points if p_start < p < p_end})
+        if not cuts:
+            result.append(data[rec["rec_start"]:p_end])
+            continue
+        prev = 0
+        for c in cuts:
+            chunk = payload[prev:c]
+            if chunk:
+                result.append(b"\x16" + rec["version"] + struct.pack("!H", len(chunk)) + chunk)
+            prev = c
+        last_chunk = payload[prev:]
+        if last_chunk:
+            result.append(b"\x16" + rec["version"] + struct.pack("!H", len(last_chunk)) + last_chunk)
 
-    if not valid_points:
-        return [data]
+    tail_start = complete_records[-1]["payload_end"]
+    if tail_start < len(data):
+        result[-1] += data[tail_start:]
 
-    records = []
-    prev = 0
-    for p in valid_points:
-        chunk = payload[prev:p]
-        if chunk:
-            rec = b"\x16" + rec_version + struct.pack("!H", len(chunk)) + chunk
-            records.append(rec)
-        prev = p
-
-    last_chunk = payload[prev:]
-    if last_chunk:
-        rec = b"\x16" + rec_version + struct.pack("!H", len(last_chunk)) + last_chunk
-        if tail:
-            rec += tail
-        records.append(rec)
-
-    return records if len(records) > 1 else [data]
+    return result if len(result) > 1 else [data]
 
 
 def create_dummy_tls_record(dummy_type: str = "alert") -> bytes:
@@ -378,30 +466,35 @@ def _parse_extensions_info(data: bytes) -> Optional[Tuple[int, int, List[Tuple[i
     if not is_tls_client_hello(data) or len(data) < 45:
         return None
     try:
-        # TLS Record Header (5 байт) + Handshake Header (4 байта) + Client Version (2 байта) + Random (32 байта) = 43 байта
-        pos = 43
-        session_id_len = data[pos]
+        records, hs_data = _extract_handshake_records(data)
+        if not records or len(hs_data) < 39 or hs_data[0] != 0x01:
+            return None
+        # Для однозаписного пакета возвращаем точные физические смещения;
+        # для многозаписного — смещения внутри склеенного handshake payload.
+        buf = data if len(records) == 1 else hs_data
+        pos = 43 if len(records) == 1 else 38
+        session_id_len = buf[pos]
         pos += 1 + session_id_len
-        if pos + 2 > len(data):
+        if pos + 2 > len(buf):
             return None
-        cipher_suites_len = struct.unpack("!H", data[pos:pos + 2])[0]
+        cipher_suites_len = struct.unpack("!H", buf[pos:pos + 2])[0]
         pos += 2 + cipher_suites_len
-        if pos >= len(data):
+        if pos >= len(buf):
             return None
-        comp_methods_len = data[pos]
+        comp_methods_len = buf[pos]
         pos += 1 + comp_methods_len
-        if pos + 2 > len(data):
+        if pos + 2 > len(buf):
             return None
 
         ext_len_pos = pos
-        extensions_len = struct.unpack("!H", data[pos:pos + 2])[0]
+        extensions_len = struct.unpack("!H", buf[pos:pos + 2])[0]
         pos += 2
-        ext_end = min(pos + extensions_len, len(data))
+        ext_end = min(pos + extensions_len, len(buf))
 
         extensions = []
         while pos + 4 <= ext_end:
-            ext_type = struct.unpack("!H", data[pos:pos + 2])[0]
-            ext_data_len = struct.unpack("!H", data[pos + 2:pos + 4])[0]
+            ext_type = struct.unpack("!H", buf[pos:pos + 2])[0]
+            ext_data_len = struct.unpack("!H", buf[pos + 2:pos + 4])[0]
             total_len = 4 + ext_data_len
             if pos + total_len > ext_end:
                 break

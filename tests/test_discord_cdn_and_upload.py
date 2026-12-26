@@ -278,8 +278,8 @@ class TestDiscordCdnAndUpload(unittest.TestCase):
             mock_record_failure.assert_not_called()
             self.assertFalse(is_ip_dead(real_cdn_dns_ip))
 
-    def test_socket_buffer_sizes_are_at_least_1mb(self):
-        """Проверка, что сокеты в _connect_target настраиваются с буферами не менее 1 МБ (1048576 байт)."""
+    def test_socket_buffer_sizes_use_os_autotuning(self):
+        """Сокеты в _connect_target не зажимают SO_RCVBUF/SO_SNDBUF вручную, сохраняя auto-tuning ОС."""
         mock_sock = MagicMock()
         mock_sock.connect.return_value = None
         with patch("socket.socket", return_value=mock_sock):
@@ -287,13 +287,11 @@ class TestDiscordCdnAndUpload(unittest.TestCase):
             calls = mock_sock.setsockopt.call_args_list
             rcv_calls = [c for c in calls if c[0][1] == socket.SO_RCVBUF]
             snd_calls = [c for c in calls if c[0][1] == socket.SO_SNDBUF]
-            self.assertTrue(len(rcv_calls) > 0)
-            self.assertTrue(len(snd_calls) > 0)
-            self.assertGreaterEqual(rcv_calls[0][0][2], 1048576)
-            self.assertGreaterEqual(snd_calls[0][0][2], 1048576)
+            self.assertEqual(rcv_calls, [])
+            self.assertEqual(snd_calls, [])
 
-    def test_direct_connect_buffer_size_is_at_least_1mb(self):
-        """Проверка размера сокетных буферов в _try_direct_connect."""
+    def test_direct_connect_buffer_size_uses_os_autotuning(self):
+        """_try_direct_connect не зажимает SO_RCVBUF/SO_SNDBUF вручную, сохраняя auto-tuning ОС."""
         mock_sock = MagicMock()
         mock_sock.connect.return_value = None
         with patch("socket.socket", return_value=mock_sock):
@@ -301,10 +299,8 @@ class TestDiscordCdnAndUpload(unittest.TestCase):
             calls = mock_sock.setsockopt.call_args_list
             rcv_calls = [c for c in calls if c[0][1] == socket.SO_RCVBUF]
             snd_calls = [c for c in calls if c[0][1] == socket.SO_SNDBUF]
-            self.assertTrue(len(rcv_calls) > 0)
-            self.assertTrue(len(snd_calls) > 0)
-            self.assertGreaterEqual(rcv_calls[0][0][2], 1048576)
-            self.assertGreaterEqual(snd_calls[0][0][2], 1048576)
+            self.assertEqual(rcv_calls, [])
+            self.assertEqual(snd_calls, [])
 
 
 if __name__ == "__main__":

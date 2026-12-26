@@ -20,16 +20,16 @@ import logging
 
 try:
     try:
-        from Floweryguard.logger import _get_app_version
-    except ImportError:
         from flowguard.logger import _get_app_version
+    except ImportError:
+        from Floweryguard.logger import _get_app_version
 except ImportError:
-    def _get_app_version(): return "1.4.0-dev.5"
+    def _get_app_version(): return "1.4.0"
 
 try:
-    from Floweryguard.logger import get_logger
-except ImportError:
     from flowguard.logger import get_logger
+except ImportError:
+    from Floweryguard.logger import get_logger
 
 logger = get_logger("DoH")
 
@@ -256,12 +256,13 @@ def auto_detect_dns_provider(user_input: str) -> DoHProvider:
         detected_port = 443
         # Проверяем порты TLS (443, 853) и читаем имя домена из сертификата
         for test_port in (443, 853):
+            s = None
+            ss = None
             try:
                 s = socket.create_connection((ip, test_port), timeout=2.0)
                 ctx = ssl._create_unverified_context()
                 ss = ctx.wrap_socket(s)
                 cert = ss.getpeercert(binary_form=True)
-                ss.close()
                 dom = extract_san_domain(cert)
                 if dom:
                     detected_host = dom
@@ -269,6 +270,13 @@ def auto_detect_dns_provider(user_input: str) -> DoHProvider:
                     break
             except Exception as e:
                 logger.debug("Port %s TLS check failed for %s: %s", test_port, ip, e)
+            finally:
+                for sock_obj in (ss, s):
+                    if sock_obj is not None:
+                        try:
+                            sock_obj.close()
+                        except Exception:
+                            pass
         return DoHProvider(
             name=detected_host,
             doh_host=detected_host,
@@ -713,8 +721,12 @@ class DoHResolver:
                 raw_resp = self._query_ip(ip, query_bytes)
                 dns_resp = parse_dns_response(raw_resp)
                 if dns_resp.rcode != 0:
-                    # NXDOMAIN или другой код завершения — сервер ответил, домен не найден
-                    return []
+                    if dns_resp.rcode == 3:
+                        # NXDOMAIN — домен не существует, переход к другому IP бессмысленен
+                        return []
+                    # SERVFAIL/REFUSED/прочие сбои — пробуем следующий IP и при исчерпании инициируем failover
+                    last_error = OSError(f"DNS rcode={dns_resp.rcode} от {ip}")
+                    continue
 
                 ips: List[str] = []
                 min_ttl = 300

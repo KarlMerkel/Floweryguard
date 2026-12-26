@@ -5,12 +5,10 @@
 (WinDivert / NFQUEUE) отправка фейкового ClientHello в реальное TCP-соединение приводит к 
 разрыву сессии сервером из-за нарушения TLS RFC (два ClientHello подряд).
 
-В Flowery v1.3.0 для безопасной подмены SNI реализована технология Bad Checksum Injection
-(см. badsum_injector.py и voice_helper.py):
-Фейковый пакет отправляется с заведомо испорченной контрольной суммой (badsum).
-Аппаратный стек сетевой карты целевого сервера мгновенно отбрасывает его без разрыва 
-соединения, а пассивный ТСПУ-инспектор (не проверяющий чексумму) захватывает поддельный
-SNI и успешно десинхронизируется!
+В Flowery v1.4.0+ пакетная инъекция фейковых пакетов с манипуляцией заголовков
+выполняется внешним помощником Zapret 2 (winws2.exe, см. voice_helper.py).
+Прямой Python-инжектор WinDivert (badsum_injector.py) удалён во избежание
+конфликтов второго дескриптора драйвера WinDivert64.sys.
 """
 
 import logging
@@ -100,11 +98,8 @@ def build_fake_http_request(whitelisted_sni: str) -> bytes:
     ).encode("ascii")
 
 
-from flowguard.badsum_injector import get_badsum_controller
-
-
 class SNISpoofer:
-    """Управление подменой SNI и отправкой спаренных TLS/HTTP записей."""
+    """Генерация образцов ClientHello/HTTP и безопасная обфускация заголовка Host."""
 
     def __init__(self, whitelisted_sni: str = "gosuslugi.ru", delay: float = 0.008):
         self.whitelisted_sni = whitelisted_sni
@@ -113,51 +108,12 @@ class SNISpoofer:
         self._cached_fake_http = build_fake_http_request(whitelisted_sni)
 
     def send_with_fake_sni_desync(self, target_sock: socket.socket, real_client_hello: bytes) -> bool:
-        """Отправляет фейковый ClientHello с разрешённым SNI через WinDivert Badsum инъекцию
-        (чтобы DPI увидел белый SNI и разблокировал сессию, а сервер отбросил пакет из-за битой чексуммы),
-        после чего отправляет настоящий ClientHello в сокет соединения.
-        Возвращает False, если WinDivert недоступен или инъекция не удалась (B9).
-        """
-        try:
-            controller = get_badsum_controller()
-            if not controller or not controller.is_available:
-                logger.debug("WinDivert badsum controller недоступен для fake SNI desync")
-                return False
-
-            injected = controller.inject_fake_sni_packet(target_sock, self._cached_fake_record)
-            if not injected:
-                logger.debug("WinDivert inject_fake_sni_packet вернул False")
-                return False
-
-        except Exception as e:
-            logger.warning("Failed to send TLS with fake SNI desync: %s", e)
-            return False
-        if self.delay > 0:
-            time.sleep(self.delay)
-        # Ошибка частичной отправки должна закрыть соединение, а не повторять ClientHello.
-        target_sock.sendall(real_client_hello)
-        return True
-
-    def send_with_fake_http_desync(self, target_sock: socket.socket, real_http_req: bytes) -> bool:
-        """Отправляет фейковый HTTP GET-запрос с белым Host через WinDivert Badsum инъекцию
-        (DPI видит белый Host gosuslugi.ru и десинхронизируется, а реальный веб-сервер отбрасывает пакет
-        из-за битой чексуммы), после чего отправляет настоящий HTTP-запрос в сокет соединения."""
-        try:
-            try:
-                controller = get_badsum_controller()
-                if controller and controller.is_available:
-                    controller.inject_fake_sni_packet(target_sock, self._cached_fake_http)
-            except Exception as e:
-                logger.debug("WinDivert badsum HTTP injection skipped/failed: %s", e)
-
-            if self.delay > 0:
-                time.sleep(self.delay)
-
-            target_sock.sendall(real_http_req)
-            return True
-        except Exception as e:
-            logger.warning("Failed to send HTTP with fake desync: %s", e)
-            return False
+        """Пакетный fake-SNI выполняется через winws2 в режиме hybrid; прямой WinDivert из Python удалён."""
+        logger.debug(
+            "send_with_fake_sni_desync отключён: прямой badsum_injector удалён "
+            "(используйте режим hybrid с winws2.exe)"
+        )
+        return False
 
     def obfuscate_http_request(self, raw_req: bytes) -> bytes:
         """Обфусцирует регистр заголовка Host (hoSt:) с сохранением реального хоста (RFC 7230 / RFC 9110).

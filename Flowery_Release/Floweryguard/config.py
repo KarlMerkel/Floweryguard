@@ -31,27 +31,20 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "timeout": 15,
         "buffer_size": 262144,
         "ipv6_mode": "disabled",
-        "early_connect": True,
     },
     "bypass": {
         "tcp_split": True,
         "tls_record_frag": True,
-        "oob_data": False,
         "http_host_obfuscation": True,
         "force_https": False,
-        "strip_ech": False,
-        "tls_padding": False,
     },
     "fragmentation": {
-        "fragment_size": 3,
         "fragment_delay": 0.001,  # Пауза между отправками; фактическая сегментация зависит от TCP-стека.
-        "tlsrec_split_at_sni": True,
     },
     "tethering": {
         "fix_ttl": True,
         "default_ttl": 65,
         "enable_timestamps": True,
-        "mask_user_agent": True,
         "ncsi_spoof": True,
         "clamp_mss": True,
         "target_mtu": 1420,
@@ -60,21 +53,20 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "block_quic": True,
     },
     "dns": {
-        "server": "Quad9",
-        "primary": "9.9.9.9",
-        "secondary": "149.112.112.112",
+        "server": "Cloudflare",
+        "primary": "1.1.1.1",
+        "secondary": "1.0.0.1",
         "enable_custom_dns": False,
-        "doh_url": "https://dns.quad9.net/dns-query",
-        "doh_name": "Quad9",
+        "doh_url": "https://cloudflare-dns.com/dns-query",
+        "doh_name": "Cloudflare",
     },
     "whitelist_bypass": {
         "auto_detect": False,
         "spoof_sni": False,
         "whitelisted_sni": "gosuslugi.ru",
-        "fake_sni_record": False,
     },
     "mode": {
-        "kind": "proxy",
+        "kind": "hybrid",
     },
     "targets": {
         "whitelist_file": "whitelist.txt",
@@ -86,15 +78,22 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "default_strategy": "combo_tlsrec_tcpsplit",
     },
     "desync": {
-        "enabled": True,
-        "fooling": "badsum",
+        "fooling": "md5sig",
         "autottl": True,
         "autottl_delta": 2,
         "ttl": 8,
         "repeats": 6,
-        "tcp_fake_desync": False,
+        "tcp_fake_desync": True,
         "fake_tls_file": "tls_clienthello_www_google_com.bin",
         "split_seqovl": 0,
+    },
+    "tg_ws_proxy": {
+        "enabled": True,
+        "host": "127.0.0.1",
+        "port": 1443,
+        "dc_ip": "",
+        "fallback_tcp": True,
+        "connect_timeout": 4,
     },
     "support": {
         "report_transport": "gateway",
@@ -180,6 +179,8 @@ class Config:
         aliases = {
             "packet_desync_fooling": "fooling",
             "packet_desync_split_seqovl": "split_seqovl",
+            "mode_kind": "kind",
+            "packet_desync_tcp": "tcp_fake_desync",
         }
         settings = {aliases.get(key, key): value for key, value in profile.items()}
         self._profile_overrides = settings if replace else {**self._profile_overrides, **settings}
@@ -270,20 +271,12 @@ class Config:
         return self.get_str("proxy", "ipv6_mode")
 
     @property
-    def early_connect(self) -> bool:
-        return self.get_bool("proxy", "early_connect")
-
-    @property
     def tcp_split(self) -> bool:
         return self.get_bool("bypass", "tcp_split")
 
     @property
     def tls_record_frag(self) -> bool:
         return self.get_bool("bypass", "tls_record_frag")
-
-    @property
-    def oob_data(self) -> bool:
-        return self.get_bool("bypass", "oob_data")
 
     @property
     def http_host_obfuscation(self) -> bool:
@@ -294,24 +287,8 @@ class Config:
         return self.get_bool("bypass", "force_https")
 
     @property
-    def strip_ech(self) -> bool:
-        return self.get_bool("bypass", "strip_ech")
-
-    @property
-    def tls_padding(self) -> bool:
-        return self.get_bool("bypass", "tls_padding")
-
-    @property
-    def fragment_size(self) -> int:
-        return self.get_int("fragmentation", "fragment_size")
-
-    @property
     def fragment_delay(self) -> float:
         return self.get_float("fragmentation", "fragment_delay")
-
-    @property
-    def tlsrec_split_at_sni(self) -> bool:
-        return self.get_bool("fragmentation", "tlsrec_split_at_sni")
 
     @property
     def fix_ttl(self) -> bool:
@@ -324,10 +301,6 @@ class Config:
     @property
     def enable_timestamps(self) -> bool:
         return self.get_bool("tethering", "enable_timestamps")
-
-    @property
-    def mask_user_agent(self) -> bool:
-        return self.get_bool("tethering", "mask_user_agent")
 
     @property
     def clamp_mss(self) -> bool:
@@ -386,10 +359,6 @@ class Config:
         return self.get_str("whitelist_bypass", "whitelisted_sni")
 
     @property
-    def whitelist_fake_sni_record(self) -> bool:
-        return self.get_bool("whitelist_bypass", "fake_sni_record")
-
-    @property
     def whitelist_file(self) -> str:
         return self.get_str("targets", "whitelist_file")
 
@@ -437,10 +406,6 @@ class Config:
         return self.get_str("support", "discord_webhook_url")
 
     @property
-    def packet_desync_enabled(self) -> bool:
-        return self.get_bool("desync", "enabled")
-
-    @property
     def packet_desync_fooling(self) -> str:
         return self.get_str("desync", "fooling")
 
@@ -471,6 +436,30 @@ class Config:
     @property
     def packet_desync_split_seqovl(self) -> int:
         return self.get_int("desync", "split_seqovl")
+
+    @property
+    def tg_ws_enabled(self) -> bool:
+        return self.get_bool("tg_ws_proxy", "enabled")
+
+    @property
+    def tg_ws_host(self) -> str:
+        return self.get_str("tg_ws_proxy", "host").strip() or "127.0.0.1"
+
+    @property
+    def tg_ws_port(self) -> int:
+        return self.get_int("tg_ws_proxy", "port")
+
+    @property
+    def tg_ws_dc_ip(self) -> str:
+        return self.get_str("tg_ws_proxy", "dc_ip").strip()
+
+    @property
+    def tg_ws_fallback_tcp(self) -> bool:
+        return self.get_bool("tg_ws_proxy", "fallback_tcp")
+
+    @property
+    def tg_ws_connect_timeout(self) -> float:
+        return max(1.0, float(self.get_int("tg_ws_proxy", "connect_timeout")))
 
 
 def load_whitelist_domains(filepath: str = "whitelist.txt") -> Tuple[set, Optional[str]]:

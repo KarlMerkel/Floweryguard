@@ -89,16 +89,11 @@ class TestPayloadIntegrity(unittest.TestCase):
         ]
 
     def test_default_config_forbids_payload_mutations(self):
-        """Проверка, что опасные мутирующие настройки по умолчанию СТРОГО ОТКЛЮЧЕНЫ."""
+        """Проверка, что опасные мутирующие настройки удалены из Config и DEFAULT_CONFIG."""
         cfg = Config()
-        self.assertFalse(cfg.oob_data, "oob_data MUST be False by default to prevent TLS 1.3 desync")
-        self.assertFalse(cfg.strip_ech, "strip_ech MUST be False by default to prevent Transcript-Hash failure")
-        self.assertFalse(cfg.tls_padding, "tls_padding MUST be False by default to prevent handshake MAC corruption")
-
-        bypass_defaults = DEFAULT_CONFIG["bypass"]
-        self.assertFalse(bypass_defaults["oob_data"])
-        self.assertFalse(bypass_defaults["strip_ech"])
-        self.assertFalse(bypass_defaults["tls_padding"])
+        for attr in ("oob_data", "strip_ech", "tls_padding"):
+            self.assertFalse(hasattr(cfg, attr), f"{attr} MUST be removed from Config")
+            self.assertNotIn(attr, DEFAULT_CONFIG["bypass"], f"{attr} MUST be removed from DEFAULT_CONFIG[bypass]")
 
     def test_all_strategies_are_non_mutating(self):
         """Проверка, что ALL_STRATEGIES содержит исключительно чистые техники фрагментации."""

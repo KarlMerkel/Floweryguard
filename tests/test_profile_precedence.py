@@ -87,9 +87,38 @@ class TestProfilePrecedence(unittest.TestCase):
         app.proxy_server = Mock()
         app.proxy_mgr = Mock()
         app.tray_icon = Mock()
-        app.voice_helper = Mock(tcp_fooling='none', fooling='none')
+        app.voice_helper = Mock(mode='proxy', tcp_desync=False, tcp_fooling='none', fooling='none')
         app.voice_helper.is_running.return_value = False
         with patch.object(main, 'is_admin', return_value=False):
             app._on_profile_switched('home_wifi', 'Домашняя сеть', 'test-network')
-        self.assertEqual(app.voice_helper.tcp_fooling, 'badsum')
+        app.voice_helper.apply_profile.assert_called_once_with(
+            mode='hybrid',
+            tcp_desync=True,
+            tcp_fooling='md5sig',
+        )
+        self.assertEqual(app.voice_helper.fooling, 'none')
+
+    def test_switch_updates_tcp_policy_legacy_helper_without_apply_profile(self):
+        from flowguard import main
+        app = object.__new__(main.FloweryApp)
+        app.config = Config(str(self.path))
+        self.manager.apply_profile('home_wifi', app.config)
+        app._is_active = True
+        app.proxy_server = Mock()
+        app.proxy_mgr = Mock()
+        app.tray_icon = Mock()
+        app.voice_helper = Mock(
+            spec=['mode', 'tcp_desync', 'tcp_fooling', 'fooling', 'is_running', 'managed_by_us', 'stop', 'start'],
+            mode='proxy',
+            tcp_desync=False,
+            tcp_fooling='none',
+            fooling='none',
+            managed_by_us=False,
+        )
+        app.voice_helper.is_running.return_value = False
+        with patch.object(main, 'is_admin', return_value=False):
+            app._on_profile_switched('home_wifi', 'Домашняя сеть', 'test-network')
+        self.assertEqual(app.voice_helper.mode, 'hybrid')
+        self.assertTrue(app.voice_helper.tcp_desync)
+        self.assertEqual(app.voice_helper.tcp_fooling, 'md5sig')
         self.assertEqual(app.voice_helper.fooling, 'none')

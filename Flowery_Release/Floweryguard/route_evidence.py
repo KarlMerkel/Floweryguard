@@ -33,7 +33,7 @@ def classify_transfer(progress, reason):
     if reason in ('idle_timeout', 'server_eof', 'server_error') and progress.incomplete_record:
         return 'incomplete_record'
     if reason == 'idle_timeout':
-        return 'response_timeout' if progress.client_bytes and not progress.server_bytes else 'idle_unknown'
+        return 'response_timeout' if ((progress.client_bytes and not progress.server_bytes) or progress.stall_window) else 'idle_unknown'
     if reason == 'server_eof':
         return 'transport_closed'
     if reason == 'server_error':

@@ -23,7 +23,6 @@ import inspect
 from flowguard.strategy import ThompsonStrategySelector
 from flowguard.voice_helper import VoiceHelper
 from flowguard.doh_resolver import DNSFailoverManager, DNS_PRESETS
-from flowguard.badsum_injector import WinDivertBadsumController
 from flowguard.proxy import (
     is_ip_dead,
     mark_ip_dead,
@@ -180,11 +179,14 @@ class TestFloweryV140Fixes(unittest.TestCase):
         self.assertNotEqual(mgr_google.primary_provider.name, mgr_google.fallback_provider.name)
 
     def test_b18_badsum_ipv6_safety(self):
-        """B18: badsum_injector не должен падать на IPv6 сокетах."""
-        injector = WinDivertBadsumController()
+        """B18: badsum_injector удалён, а SNISpoofer безопасен для IPv6 сокетов."""
+        from flowguard.sni_spoofer import SNISpoofer
+        with self.assertRaises(ModuleNotFoundError):
+            __import__("flowguard.badsum_injector")
+        spoofer = SNISpoofer()
         try:
             s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-            result = injector.inject_fake_sni_packet(s6, b"test_payload")
+            result = spoofer.send_with_fake_sni_desync(s6, b"test_payload")
             self.assertFalse(result)
             s6.close()
         except OSError:
@@ -454,6 +456,15 @@ class TestFloweryV140Fixes(unittest.TestCase):
 
         cfg = Config()
         proxy = DPIBypassProxy(cfg)
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        proxy.strategy_engine = ThompsonStrategySelector(
+            scores_file=os.path.join(tmp_dir.name, "scores.json")
+        )
+        proxy.strategy_engine.configure_allowed(
+            tcp_split=cfg.tcp_split,
+            tls_record_frag=cfg.tls_record_frag,
+        )
         ch = build_fake_client_hello("gateway-us-east1-d.discord.gg")
 
         current_sock = MagicMock()

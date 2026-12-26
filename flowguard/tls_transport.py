@@ -11,7 +11,7 @@ def relay_tls(client, upstream, running, timeout, buffer_size, on_bytes, on_prog
               long_lived=False, on_suspect=None, initial_response=b''):
     """Не расшифровывает и не повторяет запросы; учитывает доставленные байты."""
     progress = TransferProgress()
-    progress.observe_records(initial_response)
+    progress.observe_initial(initial_response)
     sockets = (client, upstream)
     buffers = {client: bytearray(), upstream: bytearray()}
     readers = set(sockets)
@@ -26,10 +26,17 @@ def relay_tls(client, upstream, running, timeout, buffer_size, on_bytes, on_prog
     while running():
         # Зависший ответ закрывается быстро, чтобы клиент повторил запрос по другому адресу;
         # простаивающее keep-alive соединение с завершённым ответом браузер может переиспользовать.
-        if client not in readers or (not long_lived and (progress.server_bytes == 0 or progress.stall_window)):
+        if client not in readers:
+            wait = short_idle
+        elif long_lived:
+            if progress.incomplete_record or (progress.server_bytes == 0 and progress.client_bytes > 0):
+                wait = short_idle
+            else:
+                wait = 3600.0
+        elif progress.server_bytes == 0 or progress.stall_window:
             wait = short_idle
         else:
-            wait = 3600.0 if long_lived else 300.0
+            wait = 300.0
         remaining = wait - (time.monotonic() - last_activity)
         if remaining <= 0:
             if buffers[client]:

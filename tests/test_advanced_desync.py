@@ -48,12 +48,12 @@ class TestAdvancedDesync(unittest.TestCase):
 
         home_wifi = BUILTIN_PROFILES["home_wifi"]["settings"]
         self.assertEqual(home_wifi.get("ipv6_mode"), "disabled")
-        self.assertEqual(home_wifi.get("packet_desync_fooling"), "badsum")
+        self.assertEqual(home_wifi.get("packet_desync_fooling"), "md5sig")
         self.assertEqual(home_wifi.get("packet_desync_split_seqovl"), 16)
 
         strict_whitelist = BUILTIN_PROFILES["strict_whitelist"]["settings"]
         self.assertEqual(strict_whitelist.get("ipv6_mode"), "disabled")
-        self.assertEqual(strict_whitelist.get("packet_desync_fooling"), "badsum")
+        self.assertEqual(strict_whitelist.get("packet_desync_fooling"), "badseq")
 
     def test_multi_doh_harvester_aggregation(self):
         """Проверка агрегации альтернативных Anycast IP через MultiDoHHarvester."""

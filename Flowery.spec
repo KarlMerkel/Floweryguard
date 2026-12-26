@@ -8,8 +8,12 @@ modules = ['flowguard.' + path.stem for path in (root / 'flowguard').glob('*.py'
 assets = [(str(root / name), '.') for name in ('whitelist.txt', 'icon.ico', 'icon.png')]
 assets.append((str(root / 'flowguard/log_viewer.py'), '.'))
 assets += [(str(root / 'packaging' / name), '.') for name in ('config.ini', 'network_profiles.json', 'hosts.txt')]
-assets += [(str(path), 'zapret_bin') for path in (root / 'zapret_bin').iterdir()
-           if path.suffix.lower() in ('.exe', '.dll', '.sys', '.bin')]
+zapret_dir = root / 'zapret_bin'
+zapret_exts = ('.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt')
+for path in sorted(zapret_dir.rglob('*')):
+    if path.is_file() and path.suffix.lower() in zapret_exts:
+        rel_parent = path.relative_to(root).parent.as_posix()
+        assets.append((str(path), rel_parent))
 
 a = Analysis(
     [str(root / 'flowguard/main.py')],

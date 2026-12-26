@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import zipfile
 
-VERSION = '1.3.2'
+VERSION = '1.4.0'
 USER_FILES = {'strategy_scores.json', 'strategy_overrides.json', 'dns_snapshot.json',
               'mtu_snapshot.json', '.env'}
 
@@ -37,6 +37,12 @@ def collect_portable(root, executable):
     info = executable.with_name('BUILD_INFO.json')
     if info.exists():
         files['BUILD_INFO.json'] = info.read_bytes()
+    zapret_exts = ('.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt')
+    zapret_root = root / 'zapret_bin'
+    if zapret_root.exists():
+        for path in sorted(zapret_root.rglob('*')):
+            if path.is_file() and path.suffix.lower() in zapret_exts:
+                files[path.relative_to(root).as_posix()] = path.read_bytes()
     return files
 
 
@@ -46,10 +52,14 @@ def collect_source(root):
         'flowguard': {'.py'}, 'Floweryguard': {'.py'}, 'tests': {'.py'},
         'Flowery_Release/flowguard': {'.py'}, 'Flowery_Release/Floweryguard': {'.py'},
         'packaging': {'.ini', '.json', '.txt', '.md'},
-        'relay': {'.js', '.mjs', '.md'}, 'zapret_bin': {'.exe', '.dll', '.sys', '.bin'},
+        'relay': {'.js', '.mjs', '.md'},
+        'zapret_bin': {'.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt'},
     }
     for folder, suffixes in folders.items():
-        for path in sorted((root / folder).rglob('*')):
+        base = root / folder
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob('*')):
             if path.is_file() and path.suffix.lower() in suffixes:
                 if path.is_symlink():
                     raise ValueError('Символическая ссылка в исходниках: ' + str(path))

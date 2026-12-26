@@ -5,7 +5,9 @@
 from test_handshake_wait import hello as real_client_hello
 import unittest
 from unittest.mock import patch, MagicMock
+import os
 import socket
+import tempfile
 import time
 
 from flowguard.config import Config
@@ -25,11 +27,21 @@ from flowguard.proxy import (
 class TestYouTubeDiscordFixes(unittest.TestCase):
     def setUp(self):
         from flowguard.proxy import _WORKING_IP_CACHE, _DEAD_IP_CACHE, _RESOLVED_IPS_CACHE
+        from flowguard.strategy import ThompsonStrategySelector
+        self._scores_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scores_dir.cleanup)
         _WORKING_IP_CACHE._cache.clear()
         _DEAD_IP_CACHE._cache.clear()
         _RESOLVED_IPS_CACHE._cache.clear()
         self.config = Config("_test_defaults_missing.ini")
         self.proxy = DPIBypassProxy(self.config)
+        self.proxy.strategy_engine = ThompsonStrategySelector(
+            scores_file=os.path.join(self._scores_dir.name, "scores.json")
+        )
+        self.proxy.strategy_engine.configure_allowed(
+            tcp_split=self.config.tcp_split,
+            tls_record_frag=self.config.tls_record_frag,
+        )
         self.proxy.shadow_prober = MagicMock()
 
     def tearDown(self):
@@ -102,10 +114,10 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
             self.assertTrue(len(connected_ips) > 0)
             self.assertEqual(connected_ips[0], real_ggc_ip)
 
-    def test_googlevideo_anycast_fallback_when_dns_empty(self):
-        """Когда DNS/DoH не вернул ни одного IP для googlevideo.com,
-        _connect_target обязан задействовать резервные GOOGLE_EDGE_ANYCAST_IPS,
-        предотвращая сбой воспроизведения первого видео в Shorts.
+    def test_googlevideo_clean_fail_when_dns_empty(self):
+        """Когда DNS/DoH не вернул ни одного IP для не-Anycast шарда *.googlevideo.com,
+        _connect_target обязан вернуть None (чистый отказ), а не подставлять чужой IP
+        (который даёт HTTP 404 Bandaid Misdirected Traffic Server).
         """
         host = "rr1---sn-no-dns.googlevideo.com"
         mock_sock = MagicMock()
@@ -127,9 +139,8 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
              patch.object(self.proxy.dns_failover, "resolve", return_value=[]), \
              patch("flowguard.proxy.resolve_fallback_dns", return_value=None):
             res = self.proxy._connect_target(host, 443)
-            self.assertIsNotNone(res)
-            self.assertTrue(len(connected_ips) > 0)
-            self.assertIn(connected_ips[0], GOOGLE_EDGE_ANYCAST_IPS)
+            self.assertIsNone(res)
+            self.assertEqual(connected_ips, [])
 
     def test_discord_host_detection(self):
         """Проверка идентификации хостов Discord и устойчивости к None/типам."""
@@ -406,7 +417,8 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
         _set_socket_meta(target_sock1, "172.217.132.170", 0.030)
         _set_socket_meta(target_sock2, "172.217.132.170", 0.030)
 
-        client_hello = real_client_hello()
+        from flowguard.sni_spoofer import build_fake_client_hello
+        client_hello = build_fake_client_hello("rr1---sn-4g5ednks.googlevideo.com")
 
         executed_strategies = []
 
@@ -431,9 +443,10 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
             )
 
             # Соединение обязано завершиться успехом на Попытке 2 с комбо-стратегией
+            target_sock1.sendall.assert_called_once_with(client_hello)
             self.assertEqual(res_sock, target_sock2)
             self.assertEqual(used_strat, "combo_tlsrec_tcpsplit")
-            self.assertIn("combo_tlsrec_tcpsplit", executed_strategies)
+            self.assertEqual(executed_strategies, ["combo_tlsrec_tcpsplit"])
             # IP не должен быть заблокирован как мёртвый
             self.assertFalse(is_ip_dead("172.217.132.170"))
 
@@ -680,9 +693,9 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
         self.assertEqual(captured_timeouts[0], min(15.0, float(self.proxy.timeout)))
         self.assertEqual(captured_timeouts[1], 300.0)
 
-    def test_googlevideo_fallback_to_anycast_when_single_ip_excluded(self):
-        """Когда DNS вернул единственный GGC IP и он исключен при fast fallback,
-        _connect_target должен задействовать GOOGLE_EDGE_ANYCAST_IPS (исправление первого видео Shorts).
+    def test_googlevideo_clean_fail_when_single_ip_excluded(self):
+        """Когда DNS вернул единственный GGC IP и он исключён при fast fallback,
+        _connect_target не должен подменять его на чужой Anycast IP (Bandaid 404).
         """
         host = "rr1---sn-silent-drop.googlevideo.com"
         mock_sock = MagicMock()
@@ -701,10 +714,8 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
              patch.object(self.proxy.dns_failover, "resolve", return_value=[failed_ggc_ip]), \
              patch("flowguard.proxy.resolve_fallback_dns", return_value=failed_ggc_ip):
             res = self.proxy._connect_target(host, 443, exclude_ip={failed_ggc_ip})
-            self.assertIsNotNone(res)
-            self.assertTrue(len(connected_ips) > 0)
-            self.assertIn(connected_ips[0], GOOGLE_EDGE_ANYCAST_IPS)
-            self.assertNotIn(failed_ggc_ip, connected_ips)
+            self.assertIsNone(res)
+            self.assertEqual(connected_ips, [])
 
     def test_resolve_fallback_dns_ipv6_filtering(self):
         """resolve_fallback_dns не должен возвращать IPv6 адрес, если ipv6_mode == 'disabled'."""

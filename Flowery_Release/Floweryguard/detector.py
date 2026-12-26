@@ -216,6 +216,61 @@ def check_sni_behavior(target_ip: str, blocked_host: str, whitelisted_host: str)
     return blocked_res, white_res
 
 
+def check_dns_poisoning(test_host: str = "www.youtube.com", timeout: float = 2.0) -> Tuple[bool, str]:
+    """Проверяет отказ/отравление системного DNS (например, заглушки или NXDOMAIN от НСДИ)."""
+    try:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+        from flowguard.proxy import is_bogon_or_sinkhole_ip
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(socket.getaddrinfo, test_host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                infos = fut.result(timeout=timeout)
+            except FuturesTimeout:
+                return True, f"Системный DNS не ответил за {timeout:.1f} с для {test_host}"
+        if not infos:
+            return True, f"Системный DNS вернул пустой ответ для {test_host}"
+        ips = [info[4][0] for info in infos if info and len(info) >= 5]
+        if ips and all(is_bogon_or_sinkhole_ip(ip) for ip in ips):
+            return True, f"Системный DNS вернул служебный адрес {ips[0]} для {test_host}"
+        return False, f"Системный DNS разрешил {test_host} -> {ips[0]}"
+    except OSError as exc:
+        return True, f"Системный DNS не разрешил {test_host}: {exc}"
+
+
+def check_16kb_stall(target_ip: str, host: str, timeout: float = 3.0) -> bool:
+    """Аккуратная read-only HTTPS-проба обрыва передачи на ~10–24 КБ (TCP 16-20 silent-drop)."""
+    import ssl
+    s = None
+    try:
+        s = socket.create_connection((target_ip, 443), timeout=timeout)
+        s.settimeout(timeout)
+        ctx = ssl.create_default_context()
+        with ctx.wrap_socket(s, server_hostname=host) as tls:
+            tls.settimeout(timeout)
+            tls.sendall(
+                f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
+                f"Accept-Encoding: identity\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            received = 0
+            try:
+                while received < 32768:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+            except (socket.timeout, TimeoutError):
+                return 10240 <= received <= 24576
+        return False
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class NetworkDetector:
     """Комплексный авто-диагност сетевых ограничений и подбор профиля обхода."""
 
@@ -290,6 +345,12 @@ class NetworkDetector:
         self.results["reachable_ips_ratio"] = f"{ip_reachable_count}/{len(BLOCKED_TARGETS)}"
         logger.info(f"Диагностика маршрутизации IP: {self.results['reachable_ips_ratio']} доступно")
 
+        dns_poisoned, dns_poison_info = check_dns_poisoning(BLOCKED_TARGETS[0]["host"])
+        self.results["dns_poisoning"] = dns_poisoned
+        self.results["dns_poisoning_details"] = dns_poison_info
+        self.results["stall_16kb_detected"] = False
+        logger.info(f"Диагностика системного DNS/НСДИ: poisoned={dns_poisoned} ({dns_poison_info})")
+
         # Проверка реакции L7 на YouTube IP
         sample = BLOCKED_TARGETS[0]
         probe_ip = resolved_sample_ip or sample["ip"]
@@ -297,6 +358,8 @@ class NetworkDetector:
         self.results["blocked_sni_passes"] = blocked_ok
         self.results["whitelisted_sni_passes"] = white_ok
         logger.info(f"Диагностика L7 SNI: blocked_sni={blocked_ok}, whitelisted_sni={white_ok}")
+        if blocked_ok:
+            self.results["stall_16kb_detected"] = check_16kb_stall(probe_ip, sample["host"])
 
         # -------------------------------------------------------------
         # КЛАССИФИКАЦИЯ И ВЫБОР РЕЖИМА
@@ -313,7 +376,6 @@ class NetworkDetector:
             mode = "STRICT_WHITELIST"
             summary = "Глухой белый список (внешние IP заблокированы маршрутизатором, открыты только ресурсы РФ)"
             profile_overrides = {
-                "fake_sni_record": False,
                 "tls_record_frag": True,
                 "tcp_split": True,
                 "fix_ttl": True,
@@ -323,7 +385,6 @@ class NetworkDetector:
             mode = "LEAKY_L7_WHITELIST"
             summary = "Частичный белый список (IP открыт, DPI режет соединения с чужим SNI)"
             profile_overrides = {
-                "fake_sni_record": False,
                 "tls_record_frag": True,
                 "tcp_split": True,
                 "fix_ttl": True,
@@ -339,8 +400,6 @@ class NetworkDetector:
                 "block_quic": False,
                 "tls_record_frag": True,
                 "tcp_split": True,
-                "oob_data": True,
-                "fake_sni_record": False,
             }
         elif not blocked_ok:
             mode = "BLACKLIST_DPI"
@@ -348,10 +407,8 @@ class NetworkDetector:
             profile_overrides = {
                 "tls_record_frag": True,
                 "tcp_split": True,
-                "oob_data": True,
                 "block_quic": False,
                 "fix_ttl": True,
-                "fake_sni_record": False,
             }
         else:
             mode = "CLEAN_INTERNET"
@@ -360,7 +417,6 @@ class NetworkDetector:
                 "fix_ttl": True,
                 "block_quic": False,
                 "tls_record_frag": True,
-                "fake_sni_record": False,
             }
 
         self.results["detected_mode"] = mode
@@ -404,7 +460,10 @@ class NetworkDetector:
         print(f"  [3] Сетевой диагноз:           \033[1;93m{summary}\033[0m")
 
         print("\n\033[1;94m [АВТОМАТИЧЕСКИ АКТИВИРОВАННЫЙ ПРОФИЛЬ ОБХОДА]:\033[0m")
-        if mode in ["LEAKY_L7_WHITELIST", "STRICT_WHITELIST"]:
+        if mode == "STRICT_WHITELIST":
+            print("  \033[91m[!] Ограничение L3 (белый список): локальный прокси и WinDivert не обходят drop до SYN-ACK.\033[0m")
+            print("     Требуется внешний relay/мост в разрешённом диапазоне IP.")
+        elif mode == "LEAKY_L7_WHITELIST":
             print(f"  \033[92m-> Профиль: 'L7 SNI/Host Spoofing + TLS Record Frag'\033[0m")
             print(f"     (Спуфинг SNI под {sni_chosen} + разделение TLS записей)")
         elif mode == "TETHERING_RESTRICTION":

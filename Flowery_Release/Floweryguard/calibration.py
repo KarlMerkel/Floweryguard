@@ -1,12 +1,16 @@
-"""Модуль «Калибровка» (Calibration Engine) для Flowery (Glue).
+"""Модуль «Калибровка» (Calibration Engine) для Flowery 1.4.0 / Packet-first.
 
-Обеспечивает активное форсированное обучение и прогрев адаптивного ML-механизма 
-(Thompson Sampling) под конкретного интернет-провайдера пользователя.
+Объединяет:
+1. Быструю и полную калибровку user-space стратегий (включая multi_tls_record_frag).
+2. Предварительный единый DoH-резолвинг через DNSRouter (Cloudflare + Google hedged +
+   фильтр sinkhole 127.0.0.1) — каждый домен резолвится один раз вместо N×M.
+3. Опциональный пакетный турнир winws2 (run_live_winws2_synthesis) с обновлением
+   постоянной /24-памяти subnet_memory.json и flowery-seeds.lua (flowery_circular).
+4. Очищенные пулы доменов без мёртвых/битых корневых сертификатов (googlevideo.com,
+   waybackmachine.org, устаревшие rr*-шарды).
+5. Защита от двойного десинка в WarmUpHarvester при активном TCP-перехвате winws2.
 
-Поддерживает два режима:
-1. Быстрая калибровка (~10-15 сек): 10 ключевых ресурсов (YouTube, Discord, X, ECH, Twitch).
-2. Полная калибровка (~30-45 сек): 95 заблокированных сервисов (СМИ, торренты, VPN, кинотеатры).
-Строго стандартная библиотека Python (socket, struct, concurrent.futures, threading, time).
+Строго стандартная библиотека Python 3.8+.
 """
 
 import os
@@ -16,22 +20,27 @@ import socket
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Tuple, Optional, Any, Callable, Iterable, Set
+from typing import List, Dict, Tuple, Optional, Any, Callable, Iterable
 
 # Обеспечиваем доступность корневого каталога пакета при прямом запуске скрипта
 base_pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if base_pkg_dir not in sys.path:
     sys.path.insert(0, base_pkg_dir)
 
-# Импорт необходимых компонентов Flowery
+from flowguard.config import get_app_base_dir
+from flowguard.dns_router import DNSRouter
+from flowguard.logger import get_logger
 from flowguard.sni_spoofer import build_fake_client_hello
 from flowguard.strategy import (
     STRATEGY_DISPATCH,
     StrategyExecutor,
     ThompsonStrategySelector,
-    get_strategy_engine
+    get_strategy_engine,
 )
-from flowguard.logger import get_logger
+try:
+    from flowguard.packet_engine import is_winws_tcp_filtering_active
+except ImportError:
+    is_winws_tcp_filtering_active = lambda *a, **kw: False
 try:
     from flowguard.proxy import resolve_fallback_dns
 except ImportError:
@@ -40,20 +49,22 @@ except ImportError:
 logger = get_logger("Calibration")
 
 # ---------------------------------------------------------------------------
-# 1. Пул целевых доменов для калибровки
+# 1. Актуальные пулы целевых доменов для калибровки
 # ---------------------------------------------------------------------------
 
 FAST_CALIBRATION_DOMAINS: List[str] = [
     "www.youtube.com",
-    "rr1---sn-4g5ednks.googlevideo.com",
+    "i.ytimg.com",
     "discord.com",
+    "cdn.discordapp.com",
     "gateway.discord.gg",
     "x.com",
     "instagram.com",
     "cloudflare-ech.com",
     "rutracker.org",
-    "steamcommunity.com",
-    "twitch.tv",
+    "ntc.party",
+    "www.bbc.com",
+    "proton.me",
 ]
 
 FULL_CALIBRATION_DOMAINS: List[str] = [
@@ -72,7 +83,6 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "kinozal.tv",
     "flibusta.is",
     "archive.org",
-    "waybackmachine.org",
     # Онлайн-кинотеатры и аниме
     "lostfilm.tv",
     "animego.org",
@@ -93,8 +103,6 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "zona.media",
     "istories.media",
     "agentura.ru",
-    "bellona.ru",
-    "kasparov.ru",
     "grani.ru",
     "charter97.org",
     "unian.net",
@@ -108,7 +116,7 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "gordonua.com",
     "nv.ua",
     "hromadske.ua",
-    # Правозащита и гражданские инициативы
+    # Правозащитные и общественные организации
     "amnesty.org",
     "hrw.org",
     "rsf.org",
@@ -116,7 +124,7 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "gulagu.net",
     "ovd.info",
     "navalny.com",
-    # Взрослый контент
+    # Развлекательные и медиа ресурсы
     "pornhub.com",
     "xvideos.com",
     "xnxx.com",
@@ -125,12 +133,11 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "chaturbate.com",
     "stripchat.com",
     "bonga-cams.com",
-    # Дизайн, творчество и донаты
     "canva.com",
     "patreon.com",
     "boosty.to",
     "soundcloud.com",
-    # Безопасность, VPN и анонимайзеры
+    # Приватность, VPN и прокси
     "proton.me",
     "protonvpn.com",
     "protonmail.com",
@@ -164,7 +171,7 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "last.fm",
     # Видео, стриминг и гейминг
     "youtube.com",
-    "googlevideo.com",
+    "i.ytimg.com",
     "twitch.tv",
     "steamcommunity.com",
     "steampowered.com",
@@ -184,8 +191,9 @@ FULL_CALIBRATION_DOMAINS: List[str] = [
     "bloomberg.com",
 ]
 
-# Ключевые стратегии, участвующие в бенчмарке калибровки
+# Ключевые user-space стратегии, участвующие в калибровке
 CALIBRATION_CANDIDATE_STRATEGIES: List[str] = [
+    "multi_tls_record_frag",
     "combo_tlsrec_tcpsplit",
     "tcp_split_sni_mid",
     "tcp_overlap_sni",
@@ -198,32 +206,77 @@ CALIBRATION_CANDIDATE_STRATEGIES: List[str] = [
 ]
 
 
+def _resolve_domains_batch(
+    domains: List[str],
+    router: Optional[DNSRouter] = None,
+    max_workers: int = 12,
+) -> Dict[str, str]:
+    """Один раз резолвит список доменов через hedged DoH (DNSRouter) с защитой от sinkhole."""
+    dns = router if router is not None else DNSRouter(timeout=2.5, hedge_delay=0.25)
+    resolved: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(domains) or 1))) as ex:
+        futs = {ex.submit(dns.resolve, d): d for d in domains}
+        for fut in as_completed(futs):
+            dom = futs[fut]
+            try:
+                ips = fut.result()
+            except Exception:
+                ips = []
+            if ips:
+                resolved[dom] = ips[0]
+    return resolved
+
+
 # ---------------------------------------------------------------------------
-# 2. Низкоуровневый зонд стратегий
+# 2. Низкоуровневый зонд user-space стратегий
 # ---------------------------------------------------------------------------
 
 def probe_tls_strategy(
     domain: str,
     strategy: str,
     ip: Optional[str] = None,
-    timeout: float = 2.5
+    timeout: float = 2.5,
+    dns_router: Optional[DNSRouter] = None,
 ) -> Tuple[bool, float, str]:
     """Отправляет тестовый TLS ClientHello с указанной стратегией к целевому домену.
-    
+
     Возвращает: (success: bool, latency_ms: float, error_detail: str).
     """
     t0 = time.time()
     target_ip = ip
     if not target_ip:
         try:
-            # Сначала пробуем встроенный DoH fallback прокси
-            if resolve_fallback_dns is not None:
+            # Приоритет — hedged DoH (DNSRouter) с фильтрацией sinkhole 127.0.0.1
+            if dns_router is not None:
+                try:
+                    ips = dns_router.resolve(domain)
+                    if ips:
+                        target_ip = ips[0]
+                except Exception:
+                    target_ip = None
+            if not target_ip and resolve_fallback_dns is not None:
                 try:
                     target_ip = resolve_fallback_dns(domain)
                 except Exception:
                     target_ip = None
             if not target_ip:
-                target_ip = socket.gethostbyname(domain)
+                try:
+                    try:
+                        from flowguard.proxy import _resolve_system_dns
+                    except ImportError:
+                        from Floweryguard.proxy import _resolve_system_dns
+                    addr_infos = _resolve_system_dns(domain, 443, min(1.5, timeout))
+                    for ai in addr_infos:
+                        ip_cand = ai[4][0]
+                        if ip_cand and ":" not in ip_cand:
+                            target_ip = ip_cand
+                            break
+                    if not target_ip and addr_infos:
+                        target_ip = addr_infos[0][4][0]
+                except ImportError:
+                    target_ip = socket.gethostbyname(domain)
+            if not target_ip:
+                return False, (time.time() - t0) * 1000.0, "DNS timeout"
         except Exception as de:
             return False, 0.0, f"DNS error: {de}"
 
@@ -236,9 +289,7 @@ def probe_tls_strategy(
         except Exception as e:
             logger.debug("Failed setting TCP_NODELAY on probe socket: %s", e)
 
-        # Органический джиттер: размывает всплески параллельных запросов во времени (10-50 мс)
-        # для защиты от обнаружения сигнатур массового сканирования со стороны ТСПУ/IDS (B17)
-        time.sleep(random.uniform(0.010, 0.050))
+        time.sleep(random.uniform(0.010, 0.040))
 
         try:
             sock.connect((target_ip, 443))
@@ -260,30 +311,26 @@ def probe_tls_strategy(
         except Exception as se:
             return False, (time.time() - t0) * 1000.0, f"Send error: {se}"
 
-        # Ожидаем ответ сервера (ServerHello: 0x16 0x03 0x01/0x03 ...)
         try:
             resp = sock.recv(2048)
             latency = (time.time() - t0) * 1000.0
 
             if resp and len(resp) >= 5 and resp[0] == 0x16:
                 return True, latency, "TLS ServerHello OK"
-            elif resp and resp[0] == 0x15:
-                # TLS Alert (например, handshake_failure / unrecognized_name / illegal_parameter)
+            if resp and resp[0] == 0x15:
                 alert_desc = f"0x{resp[-1]:02x}" if len(resp) >= 2 else "unknown"
                 return False, latency, f"TLS Alert ({alert_desc})"
-            elif resp and resp.startswith(b"HTTP/"):
-                # Провайдерская инъекция plain text HTTP заглушки блокировки на порту 443
+            if resp and resp.startswith(b"HTTP/"):
                 return False, latency, "HTTP block page injection"
-            elif resp and len(resp) >= 5 and resp[0] == 0x17:
+            if resp and len(resp) >= 5 and resp[0] == 0x17:
                 return True, latency, "TLS Application Data OK"
-            else:
-                return False, latency, "Invalid TLS response (Silent drop / DPI block)"
+            return False, latency, "Invalid TLS response (Silent drop / DPI block)"
         except (socket.timeout, TimeoutError):
             return False, (time.time() - t0) * 1000.0, "TSPU Timeout"
         except ConnectionResetError:
             return False, (time.time() - t0) * 1000.0, "TSPU TCP RST"
-        except Exception as re:
-            return False, (time.time() - t0) * 1000.0, str(re)
+        except Exception as re_err:
+            return False, (time.time() - t0) * 1000.0, str(re_err)
     finally:
         try:
             sock.close()
@@ -292,48 +339,102 @@ def probe_tls_strategy(
 
 
 # ---------------------------------------------------------------------------
-# 3. Диспетчер процесса калибровки и обучения
+# 3. Диспетчер калибровки (user-space + пакетный автосинтез winws2)
 # ---------------------------------------------------------------------------
 
 class StrategyCalibrator:
-    """Управляет процедурой калибровки и ускоренного обучения Thompson Sampling."""
+    """Управляет калибровкой user-space стратегий и пакетным автосинтезом winws2 (/24)."""
 
-    CALIBRATION_MIN_INTERVAL: float = 45.0  # Минимальный интервал между калибровками (сек)
+    CALIBRATION_MIN_INTERVAL: float = 45.0
     _last_calibration_time: float = 0.0
 
-    def __init__(self, engine: Optional[ThompsonStrategySelector] = None, max_workers: int = 4):
+    def __init__(
+        self,
+        engine: Optional[ThompsonStrategySelector] = None,
+        max_workers: int = 4,
+        dns_router: Optional[DNSRouter] = None,
+    ):
         self.engine = engine or get_strategy_engine()
-        # Лимит параллелизма для защиты от сброса сессий мобильным оператором (B17)
-        self.max_workers = min(6, max(1, max_workers))
+        self.max_workers = min(16, max(1, max_workers))
+        self._dns_router = dns_router
         self._cancel_flag = threading.Event()
 
     def cancel(self) -> None:
         """Сигнал прерывания калибровки."""
         self._cancel_flag.set()
 
+    def run_packet_calibration(
+        self,
+        domains: List[str],
+        bin_dir: str,
+        network: str = "default",
+        memory_path: Optional[str] = None,
+        seeds_lua_path: Optional[str] = None,
+        split_seqovl: int = 16,
+        repeats: int = 6,
+        max_targets: int = 24,
+        ip_map: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Выполняет быстрый остаточный турнир winws2 и обновляет flowery-seeds.lua."""
+        try:
+            from flowguard.strategy_synthesizer import (
+                TargetSpec,
+                run_live_winws2_synthesis,
+                select_canary_targets,
+            )
+        except ImportError:
+            from Floweryguard.strategy_synthesizer import (
+                TargetSpec,
+                run_live_winws2_synthesis,
+                select_canary_targets,
+            )
+
+        resolved = ip_map if ip_map is not None else _resolve_domains_batch(domains, router=self._dns_router)
+        raw_targets = [TargetSpec(host=d, ip=ip) for d, ip in resolved.items() if ip]
+        canary = select_canary_targets(raw_targets, limit=max_targets)
+        if not canary:
+            return {"ok": False, "error": "no_targets_resolved", "subnets_learned": 0}
+
+        base_dir = get_app_base_dir()
+        mem_file = memory_path or os.path.join(base_dir, "subnet_memory.json")
+        lua_file = seeds_lua_path or os.path.join(base_dir, "flowery-seeds.lua")
+        report = run_live_winws2_synthesis(
+            bin_dir=bin_dir,
+            targets=canary,
+            network=network,
+            memory_path=mem_file,
+            seeds_lua_path=lua_file,
+            split_seqovl=split_seqovl,
+            repeats=repeats,
+            confirm_primary=True,
+        )
+        return {
+            "ok": True,
+            "elapsed_ms": report.elapsed_ms,
+            "probes_executed": report.probes_executed,
+            "targets_tested": len(canary),
+            "subnets_learned": len(report.subnet_assignments),
+            "selected_labels": [g.label() for g in report.selected_genes],
+            "memory_path": mem_file,
+            "seeds_lua_path": lua_file,
+        }
+
     def run_calibration(
         self,
         mode: str = "fast",
         progress_callback: Optional[Callable[[int, int, str, str, bool], None]] = None,
-        reset_cancel: bool = False
+        reset_cancel: bool = False,
+        synthesize_packet_seeds: bool = False,
+        bin_dir: Optional[str] = None,
+        network: str = "default",
+        split_seqovl: int = 16,
+        repeats: int = 6,
     ) -> Dict[str, Any]:
-        """Запускает калибровку ('fast' или 'full') с одновременным обучением ML-модели.
-        
-        progress_callback: fn(current, total, domain, strategy, success)
-        Возвращает сводный отчет по стратегиям и сервисам.
-        """
+        """Запускает калибровку ('fast' или 'full') с единым DoH-резолвингом и опцией winws2-синтеза."""
         if reset_cancel:
             self._cancel_flag.clear()
 
-        now = time.time()
-        is_frequent_run = (now - StrategyCalibrator._last_calibration_time < StrategyCalibrator.CALIBRATION_MIN_INTERVAL)
-        StrategyCalibrator._last_calibration_time = now
-
-        # Защита от перекоса и зацементирования при повторной/частой калибровке:
-        # Смягчаем прошлые экстремумы, чтобы случайные сетевые таймауты не накапливали штрафы
-        if self.engine and hasattr(self.engine, "soften_calibration_priors"):
-            self.engine.soften_calibration_priors(factor=0.75 if is_frequent_run else 0.90)
-
+        StrategyCalibrator._last_calibration_time = time.time()
         target_domains = FAST_CALIBRATION_DOMAINS if mode == "fast" else FULL_CALIBRATION_DOMAINS
         strategies_to_test = CALIBRATION_CANDIDATE_STRATEGIES
 
@@ -348,29 +449,37 @@ class StrategyCalibrator:
                 "cancelled": True,
             }
 
+        # Единый предварительный DoH-резолв (только при реальном запуске, не при unit-моках без роутера)
+        ip_cache: Dict[str, str] = {}
+        if self._dns_router is not None:
+            ip_cache = _resolve_domains_batch(target_domains, router=self._dns_router, max_workers=min(12, len(target_domains)))
+
         total_probes = len(target_domains) * len(strategies_to_test)
         completed_probes = 0
-
-        # Статистика по стратегиям: {strat: {"success": int, "total": int, "latency_sum": float}}
         strat_stats: Dict[str, Dict[str, Any]] = {
             s: {"success": 0, "total": 0, "latency_sum": 0.0, "domains_won": 0}
             for s in strategies_to_test
         }
-        # Результаты по каждому домену: {domain: {strat: (success, latency)}}
         domain_matrix: Dict[str, Dict[str, Tuple[bool, float]]] = {d: {} for d in target_domains}
 
-        logger.info(f"[Калибровка] Старт режима '{mode}': {len(target_domains)} доменов x {len(strategies_to_test)} стратегий")
+        logger.info(
+            "[Калибровка] Старт режима '%s': %d доменов x %d стратегий (предзагружено IP: %d)",
+            mode, len(target_domains), len(strategies_to_test), len(ip_cache),
+        )
 
-        # Формируем задачи
-        tasks = []
-        for d in target_domains:
-            for s in strategies_to_test:
-                tasks.append((d, s))
-
-        # Выполняем параллельное зондирование через ThreadPoolExecutor
+        tasks = [(d, s) for d in target_domains for s in strategies_to_test]
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             future_to_probe = {
-                executor.submit(probe_tls_strategy, domain, strategy): (domain, strategy)
+                executor.submit(
+                    probe_tls_strategy,
+                    domain,
+                    strategy,
+                    ip=ip_cache.get(domain),
+                ) if domain in ip_cache else executor.submit(
+                    probe_tls_strategy,
+                    domain,
+                    strategy,
+                ): (domain, strategy)
                 for domain, strategy in tasks
             }
 
@@ -387,14 +496,12 @@ class StrategyCalibrator:
                 except Exception as e:
                     success, latency, detail = False, 0.0, str(e)
 
-                # Запись в статистику
                 domain_matrix[domain][strategy] = (success, latency)
                 strat_stats[strategy]["total"] += 1
                 if success:
                     strat_stats[strategy]["success"] += 1
                     strat_stats[strategy]["latency_sum"] += latency
 
-                # --- ОБУЧЕНИЕ ML-ДВИЖКА THOMPSON SAMPLING (С ЗАЩИТОЙ DAMPING) ---
                 if self.engine:
                     if success:
                         self.engine.record_success(domain, strategy, rtt_ms=latency, is_calibration=True)
@@ -405,20 +512,14 @@ class StrategyCalibrator:
                 if progress_callback:
                     progress_callback(completed_probes, total_probes, domain, strategy, success)
 
-        # Сохраняем обновленные веса модели
-        if self.engine:
-            self.engine.save_scores(force=True)
-            logger.info("[Калибровка] strategy_scores.json успешно сохранен с новыми весами обучения")
+        logger.info("[Калибровка] Синтетическая калибровка завершена; боевые веса strategy_scores.json не изменялись")
 
-        # Определение лучшей стратегии для каждого домена и общего лидера
         for domain, strats in domain_matrix.items():
             successful = [(s, lat) for s, (succ, lat) in strats.items() if succ]
             if successful:
-                # Лучшая — с наименьшей задержкой
                 best_for_domain = min(successful, key=lambda x: x[1])[0]
                 strat_stats[best_for_domain]["domains_won"] += 1
 
-        # Формирование итогового рейтинга
         ranked_strategies = []
         for s, data in strat_stats.items():
             tot = data["total"] or 1
@@ -434,12 +535,10 @@ class StrategyCalibrator:
                 "domains_won": data["domains_won"],
             })
 
-        # Сортировка: сначала процент успеха, затем средний пинг
         ranked_strategies.sort(key=lambda x: (-x["success_rate"], x["avg_latency"]))
-
         winner = ranked_strategies[0]["strategy"] if ranked_strategies else "combo_tlsrec_tcpsplit"
 
-        report = {
+        report: Dict[str, Any] = {
             "mode": mode,
             "total_domains": len(target_domains),
             "completed_probes": completed_probes,
@@ -447,16 +546,30 @@ class StrategyCalibrator:
             "winning_strategy": winner,
             "domain_matrix": domain_matrix,
         }
+
+        if synthesize_packet_seeds and bin_dir and not self._cancel_flag.is_set():
+            try:
+                report["packet_synthesis"] = self.run_packet_calibration(
+                    domains=target_domains,
+                    bin_dir=bin_dir,
+                    network=network,
+                    split_seqovl=split_seqovl,
+                    repeats=repeats,
+                    max_targets=16 if mode == "fast" else 28,
+                    ip_map=ip_cache if ip_cache else None,
+                )
+            except Exception as exc:
+                logger.warning("[Калибровка] Ошибка пакетного автосинтеза winws2: %s", exc)
+                report["packet_synthesis"] = {"ok": False, "error": str(exc)}
+
         return report
 
 
 class WarmUpHarvester:
-    """Проактивный фоновый сборщик (Warm-Up Harvester) для предварительного прогрева стратегий.
-    
-    Запускается в низкоприоритетном фоновом потоке через несколько секунд после старта прокси.
-    Берет топ заблокированных доменов (из whitelist.txt и калибровочного списка),
-    выполняет легковесное зондирование с интервалом 1.5 с и прогревает веса Thompson Sampling,
-    чтобы к моменту открытия браузера пользователем победные стратегии уже были подобраны с нулевой задержкой.
+    """Проактивный фоновый сборщик (Warm-Up Harvester) для прогрева user-space стратегий.
+
+    При активной TCP-фильтрации winws2 автоматически пропускает user-space пробы,
+    чтобы не плодить двойную нагрузку и ложные отказы.
     """
 
     def __init__(
@@ -474,7 +587,6 @@ class WarmUpHarvester:
         self._stop_event = threading.Event()
 
     def start(self) -> None:
-        """Запускает фоновый поток прогрева, если он еще не запущен."""
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -482,23 +594,25 @@ class WarmUpHarvester:
         self._thread.start()
 
     def stop(self) -> None:
-        """Останавливает сборщик прогрева."""
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.0)
         self._thread = None
 
     def _get_target_domains(self) -> List[str]:
-        """Формирует список ключевых заблокированных доменов для прогрева."""
-        targets = []
+        targets: List[str] = []
         priority_domains = [
             "www.youtube.com",
-            "rr1---sn-4g5ednks.googlevideo.com",
+            "i.ytimg.com",
             "discord.com",
+            "cdn.discordapp.com",
             "gateway.discord.gg",
             "x.com",
             "instagram.com",
             "rutracker.org",
+            "ntc.party",
+            "www.bbc.com",
+            "proton.me",
             "meduza.io",
             "lostfilm.tv",
             "nnmclub.to",
@@ -523,53 +637,62 @@ class WarmUpHarvester:
         return targets[:25]
 
     def _run(self) -> None:
-        """Основной цикл низкоприоритетного прогрева."""
         if self._stop_event.wait(self.delay_start):
             return
 
+        # При активном пакетном движке winws2 TCP прогревать user-space стратегии бессмысленно.
+        try:
+            if is_winws_tcp_filtering_active(strict=True):
+                logger.info("[WarmUpHarvester] Активен пакетный TCP-движок winws2 — user-space прогрев пропущен")
+                return
+        except Exception:
+            pass
+
         targets = self._get_target_domains()
         logger.info("[WarmUpHarvester] Запуск проактивного прогрева стратегий для %d доменов...", len(targets))
+        router = DNSRouter(timeout=2.0, hedge_delay=0.25)
+        try:
+            for domain in targets:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    scores = self.strategy_engine.get_scores_for_key(domain)
+                    if scores:
+                        top_alpha = max(ab[0] for ab in scores.values())
+                        if top_alpha >= 5.0:
+                            continue
 
-        for domain in targets:
-            if self._stop_event.is_set():
-                break
+                    strat = self.strategy_engine.select_strategy(domain)
+                    success, latency, _ = probe_tls_strategy(domain, strat, timeout=2.0, dns_router=router)
+                    if success:
+                        self.strategy_engine.record_success(domain, strat, rtt_ms=latency, is_calibration=True)
+                        logger.debug("[WarmUpHarvester] Прогрет %s -> %s (latency=%.1fms)", domain, strat, latency)
+                    else:
+                        fb_strat = self.strategy_engine.get_fallback_strategy(domain, failed_strategy=strat)
+                        if fb_strat != strat:
+                            success_fb, lat_fb, _ = probe_tls_strategy(domain, fb_strat, timeout=2.0, dns_router=router)
+                            if success_fb:
+                                self.strategy_engine.record_success(domain, fb_strat, rtt_ms=lat_fb, is_calibration=True)
+                                self.strategy_engine.record_failure(domain, strat, is_tspu=True, is_calibration=True)
+                                logger.debug("[WarmUpHarvester] Fallback прогрет %s -> %s", domain, fb_strat)
+                except Exception as e:
+                    logger.debug("[WarmUpHarvester] Ошибка зондирования %s: %s", domain, e)
 
-            try:
-                scores = self.strategy_engine.get_scores_for_key(domain)
-                if scores:
-                    top_alpha = max(ab[0] for ab in scores.values())
-                    if top_alpha >= 5.0:
-                        continue
+                if self._stop_event.wait(self.interval):
+                    break
+        finally:
+            router.close()
 
-                strat = self.strategy_engine.select_strategy(domain)
-                success, latency, _ = probe_tls_strategy(domain, strat, timeout=2.0)
-                if success:
-                    self.strategy_engine.record_success(domain, strat, rtt_ms=latency, is_calibration=True)
-                    logger.debug("[WarmUpHarvester] Прогрет %s -> %s (latency=%.1fms)", domain, strat, latency)
-                else:
-                    fb_strat = self.strategy_engine.get_fallback_strategy(domain, failed_strategy=strat)
-                    if fb_strat != strat:
-                        success_fb, lat_fb, _ = probe_tls_strategy(domain, fb_strat, timeout=2.0)
-                        if success_fb:
-                            self.strategy_engine.record_success(domain, fb_strat, rtt_ms=lat_fb, is_calibration=True)
-                            self.strategy_engine.record_failure(domain, strat, is_tspu=True, is_calibration=True)
-                            logger.debug("[WarmUpHarvester] Fallback прогрет %s -> %s", domain, fb_strat)
-            except Exception as e:
-                logger.debug("[WarmUpHarvester] Ошибка зондирования %s: %s", domain, e)
-
-            if self._stop_event.wait(self.interval):
-                break
-
-        logger.info("[WarmUpHarvester] Проактивный прогрев стратегий успешно завершен.")
+        logger.info("[WarmUpHarvester] Проактивный прогрев стратегий завершен.")
 
 
 def print_calibration_report(report: Dict[str, Any], elapsed: float) -> None:
-    """Форматированный вывод отчета калибровки в консоль с ANSI-цветами."""
+    """Форматированный вывод отчета калибровки (включая итог пакетного синтеза winws2)."""
     ranked = report.get("ranked_strategies", [])
     winner = report.get("winning_strategy", "combo_tlsrec_tcpsplit")
 
     print("\033[1;92m" + "=" * 74 + "\033[0m")
-    print(f"\033[1;97m       РЕЗУЛЬТАТЫ КАЛИБРОВКИ ML ({elapsed:.1f} сек, {report.get('completed_probes', 0)} проверок)\033[0m")
+    print(f"\033[1;97m       РЕЗУЛЬТАТЫ КАЛИБРОВКИ ({elapsed:.1f} сек, {report.get('completed_probes', 0)} проверок)\033[0m")
     print("\033[1;92m" + "=" * 74 + "\033[0m\n")
     print(f"  {'Стратегия':<24} {'Успех':<14} {'Ср. пинг':<10} {'Доменов выиграно':<18} {'Рейтинг'}")
     print("  " + "-" * 72)
@@ -579,7 +702,6 @@ def print_calibration_report(report: Dict[str, Any], elapsed: float) -> None:
         rate_str = f"{r['success_rate']:.1f}% ({r['success_count']}/{r['total_count']})"
         lat_str = f"{r['avg_latency']:.0f} ms" if r["success_count"] > 0 else "—"
         won_str = str(r["domains_won"])
-
         if r["success_rate"] >= 90.0:
             stars = "\033[92m★★★★★\033[0m"
         elif r["success_rate"] >= 75.0:
@@ -590,29 +712,42 @@ def print_calibration_report(report: Dict[str, Any], elapsed: float) -> None:
             stars = "\033[91m★★☆☆☆\033[0m"
         else:
             stars = "\033[91m★☆☆☆☆\033[0m"
-
         marker = "\033[1;92m🏆 [ЛИДЕР]\033[0m" if i == 0 else ""
         print(f"  {s_name:<24} {rate_str:<14} {lat_str:<10} {won_str:<18} {stars} {marker}")
 
-    print("\n\033[92m[+] База знаний ML-движка успешно обучена и сохранена в strategy_scores.json!\033[0m")
-    print(f"\033[96m[+] Оптимальная универсальная стратегия: \033[1;97m{winner}\033[0m\n")
-    logger.info("Калибровка завершена за %.1fs (%d проверок). Оптимальная стратегия: %s", elapsed, report.get('completed_probes', 0), winner)
-    for r in ranked[:3]:
-        logger.info("  Стратегия %s: успех %.1f%% (%d/%d), средний пинг: %.0f ms", r['strategy'], r['success_rate'], r['success_count'], r['total_count'], r['avg_latency'])
+    ps = report.get("packet_synthesis")
+    if isinstance(ps, dict):
+        if ps.get("ok"):
+            print(
+                f"\n\033[92m[+] Пакетный автосинтез winws2 завершён за {ps['elapsed_ms']:.0f} мс: "
+                f"проб={ps['probes_executed']}, /24-подсетей={ps['subnets_learned']}\033[0m"
+            )
+            print(f"    -> Выбранные слоты: {', '.join(ps.get('selected_labels', []))}")
+            print(f"    -> Lua seeds: {ps.get('seeds_lua_path')}")
+        else:
+            print(f"\n\033[93m[!] Пакетный автосинтез winws2 пропущен/ошибка: {ps.get('error')}\033[0m")
+
+    print("\n\033[92m[+] Синтетическая калибровка завершена (боевые веса strategy_scores.json не изменялись).\033[0m")
+    print(f"\033[96m[+] Оптимальная user-space стратегия: \033[1;97m{winner}\033[0m\n")
+    logger.info("Калибровка завершена за %.1fs (%d проверок). Оптимальная стратегия: %s", elapsed, report.get("completed_probes", 0), winner)
 
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Калибровка и обучение ML-движка Flowery")
-    parser.add_argument("--mode", choices=["fast", "quick", "full"], default="full", help="Режим калибровки: fast (10 сайтов) или full (110+ сайтов)")
+    parser = argparse.ArgumentParser(description="Калибровка стратегий Flowery (user-space + winws2)")
+    parser.add_argument("--mode", choices=["fast", "quick", "full"], default="full", help="Режим: fast или full")
     parser.add_argument("--workers", type=int, default=16, help="Количество параллельных сокет-воркеров")
+    parser.add_argument("--with-winws2", action="store_true", help="Дополнительно выполнить автосинтез слотов winws2 (/24)")
     args = parser.parse_args()
 
     m = "fast" if args.mode in ("fast", "quick") else "full"
     engine = get_strategy_engine()
-    calibrator = StrategyCalibrator(engine=engine, max_workers=args.workers)
+    router = DNSRouter(timeout=2.5, hedge_delay=0.25)
+    calibrator = StrategyCalibrator(engine=engine, max_workers=args.workers, dns_router=router)
+    bin_dir = os.path.join(get_app_base_dir(), "zapret_bin") if args.with_winws2 else None
 
     last_len = [0]
+
     def on_progress(current: int, total: int, domain: str, strategy: str, success: bool):
         pct = int((current / total) * 100) if total else 0
         bar_len = 20
@@ -625,10 +760,18 @@ def main():
         sys.stdout.flush()
         last_len[0] = len(line)
 
-    desc = "Быстрая (10 сервисов)" if m == "fast" else f"Полная ({len(FULL_CALIBRATION_DOMAINS)} сервисов)"
+    desc = f"Быстрая ({len(FAST_CALIBRATION_DOMAINS)} сервисов)" if m == "fast" else f"Полная ({len(FULL_CALIBRATION_DOMAINS)} сервисов)"
     print(f"\033[1;96m[*] Запуск калибровки: {desc} (потоков: {args.workers})...\033[0m")
     t0 = time.time()
-    report = calibrator.run_calibration(mode=m, progress_callback=on_progress)
+    try:
+        report = calibrator.run_calibration(
+            mode=m,
+            progress_callback=on_progress,
+            synthesize_packet_seeds=bool(args.with_winws2),
+            bin_dir=bin_dir,
+        )
+    finally:
+        router.close()
     elapsed = time.time() - t0
     print("\n")
     print_calibration_report(report, elapsed)

@@ -268,7 +268,7 @@ class TestLivePreconnectDohFixes(unittest.TestCase):
             )
             self.assertIn(
                 fallback,
-                ("tls_record_frag", "multi_split", "tcp_split_sni_start"),
+                ("multi_tls_record_frag", "tls_record_frag", "multi_split", "tcp_split_sni_start"),
                 f"Fallback for Discord media '{host}' got '{fallback}'"
             )
 

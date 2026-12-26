@@ -7,8 +7,10 @@
 4. Приоритет combo_tlsrec_tcpsplit в get_fallback_strategy при сбросе ТСПУ.
 """
 
+import os
 import socket
 import struct
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -20,8 +22,17 @@ from flowguard.sni_spoofer import build_fake_client_hello
 
 class TestSSLRecordTooLongFix(unittest.TestCase):
     def setUp(self):
+        self._scores_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scores_dir.cleanup)
         self.config = Config()
         self.proxy = DPIBypassProxy(self.config)
+        self.proxy.strategy_engine = ThompsonStrategySelector(
+            scores_file=os.path.join(self._scores_dir.name, "scores.json")
+        )
+        self.proxy.strategy_engine.configure_allowed(
+            tcp_split=self.config.tcp_split,
+            tls_record_frag=self.config.tls_record_frag,
+        )
         self.proxy.shadow_prober = MagicMock()
 
     def test_no_502_bad_gateway_sent_over_tls_tunnel(self):

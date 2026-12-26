@@ -151,10 +151,25 @@ class SystemProxyManager:
             print(f"[!] Ошибка чтения настроек прокси: {e}")
         return enable, server, override
 
+    def _matches_proxy_address(self, server: Optional[str]) -> bool:
+        """Точное сравнение адреса прокси (исключает ложное совпадение 8118 и 81180)."""
+        if not server or not self.proxy_address:
+            return False
+        target = self.proxy_address.strip().lower()
+        for raw_part in str(server).split(";"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            if "=" in part:
+                _, part = part.split("=", 1)
+            if part.strip().lower() == target:
+                return True
+        return False
+
     def is_stale_proxy_present(self) -> bool:
         """Проверяет, остались ли настройки прокси от предыдущего некорректно завершенного сеанса."""
         enable, server, _ = self.get_current_settings()
-        if enable != 1 or not server or self.proxy_address not in server:
+        if enable != 1 or not self._matches_proxy_address(server):
             return False
         # Проверяем, запущен ли реальный процесс прокси на этом адресе:порту
         try:
@@ -181,7 +196,7 @@ class SystemProxyManager:
 
             # Защита от сохранения нашего же прокси как 'оригинального' при падении прошлой сессии
             if not self._is_active:
-                if cur_server and self.proxy_address in cur_server:
+                if self._matches_proxy_address(cur_server):
                     self.original_enable = 0
                     self.original_server = None
                     self.original_override = None
@@ -207,7 +222,7 @@ class SystemProxyManager:
     def ensure_active(self) -> bool:
         """Проверяет и восстанавливает активность системного прокси, если Windows или сторонний софт отключили его (например, при выходе из сна/гибернации)."""
         enable, server, override = self.get_current_settings()
-        if enable != 1 or not server or self.proxy_address not in server:
+        if enable != 1 or not self._matches_proxy_address(server):
             logger.info("ensure_active: прокси был отключен внешним событием, повторное включение")
             return self.enable()
         # Даже если флаг в реестре стоит, освежаем кэш WinINet после пробуждения
@@ -224,7 +239,7 @@ class SystemProxyManager:
                 prev_enable = self.original_enable if (self.original_enable is not None and not force) else 0
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, prev_enable)
 
-                if self.original_server and self.proxy_address not in self.original_server:
+                if self.original_server and not self._matches_proxy_address(self.original_server):
                     winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, self.original_server)
                 else:
                     try:
@@ -256,16 +271,33 @@ class SystemProxyManager:
     def force_cleanup(self) -> bool:
         """Принудительно сбрасывает настройки прокси Windows до состояния по умолчанию."""
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, access) as key:
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                removed_our_server = False
+                cur_server = None
                 try:
                     cur_server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                    if cur_server and self.proxy_address in cur_server:
+                    if self._matches_proxy_address(cur_server):
                         winreg.DeleteValue(key, "ProxyServer")
+                        removed_our_server = True
                 except FileNotFoundError:
+                    removed_our_server = True
                     logger.debug("force_cleanup: ProxyServer уже отсутствует в реестре")
                 except Exception as e:
                     logger.debug(f"force_cleanup: ошибка удаления ProxyServer: {e}")
+
+                try:
+                    cur_override, _ = winreg.QueryValueEx(key, "ProxyOverride")
+                    override_is_ours = bool(
+                        cur_override and any(m in cur_override.lower() for m in ("<local>", "msftconnecttest.com", "msftncsi.com"))
+                    )
+                    if removed_our_server or (not cur_server and override_is_ours):
+                        winreg.DeleteValue(key, "ProxyOverride")
+                except FileNotFoundError:
+                    logger.debug("force_cleanup: ProxyOverride уже отсутствует в реестре")
+                except Exception as e:
+                    logger.debug(f"force_cleanup: ошибка удаления ProxyOverride: {e}")
             refresh_system_proxy_settings()
             self._is_active = False
             logger.info("Принудительный сброс настроек системного прокси выполнен успешно")

@@ -66,7 +66,6 @@ class TestAuditCycleFixes(unittest.TestCase):
         cfg = Config()
         cfg.set_override("http_host_obfuscation", True)
         cfg.set_override("whitelist_spoof_sni", False)
-        cfg.set_override("mask_user_agent", False)
         proxy = DPIBypassProxy(cfg)
 
         req = (
@@ -113,7 +112,6 @@ class TestAuditCycleFixes(unittest.TestCase):
     def test_proxy_early_connect_abort_event_socket_cleanup(self):
         """Проверяет, что при досрочном отключении клиента фоновый сокет закрывается."""
         cfg = Config()
-        cfg.set_override("early_connect", True)
         proxy = DPIBypassProxy(cfg)
 
         mock_target_sock = MagicMock()
@@ -257,41 +255,13 @@ class TestAuditCycleFixes(unittest.TestCase):
         self.assertIn(b"hoSt: example.com", head)
         self.assertNotIn(b"Host: gosuslugi.ru", head)
 
-    def test_sni_spoofer_fake_http_desync_execution(self):
-        """Проверяет, что send_with_fake_http_desync отправляет фейковый пакет и затем реальный HTTP запрос."""
+    def test_sni_spoofer_fake_http_desync_removed(self):
+        """Проверяет, что send_with_fake_http_desync и badsum_injector удалены (без прямого WinDivert)."""
         from flowguard.sni_spoofer import SNISpoofer
         spoofer = SNISpoofer(whitelisted_sni="gosuslugi.ru", delay=0)
-        mock_sock = MagicMock()
-        mock_ctrl = MagicMock()
-        mock_ctrl.is_available = True
-        with patch("flowguard.sni_spoofer.get_badsum_controller", return_value=mock_ctrl):
-            req = b"GET / HTTP/1.1\r\nhoSt: example.com\r\n\r\n"
-            res = spoofer.send_with_fake_http_desync(mock_sock, req)
-            self.assertTrue(res)
-            # Фейковый пакет инжектирован с белым Host
-            mock_ctrl.inject_fake_sni_packet.assert_called_once()
-            injected_payload = mock_ctrl.inject_fake_sni_packet.call_args[0][1]
-            self.assertIn(b"Host: gosuslugi.ru", injected_payload)
-            # Реальный сокет получил настоящий запрос с hoSt: example.com
-            mock_sock.sendall.assert_called_once_with(req)
-
-    def test_badsum_injector_custom_seq_ack(self):
-        """Проверяет передачу кастомных seq и ack в inject_fake_sni_packet."""
-        from flowguard.badsum_injector import WinDivertBadsumController
-        controller = WinDivertBadsumController()
-        mock_sock = MagicMock()
-        mock_sock.getsockname.return_value = ("192.168.1.10", 54321)
-        mock_sock.getpeername.return_value = ("93.184.216.34", 80)
-        with patch.object(controller, "inject_packet", return_value=True) as mock_inject:
-            res = controller.inject_fake_sni_packet(mock_sock, b"TEST", seq=1234567, ack=7654321)
-            self.assertTrue(res)
-            mock_inject.assert_called_once()
-            raw_pkt = mock_inject.call_args[0][0]
-            # IPv4 header: 20 bytes, TCP header: seq at offset 24..28, ack at offset 28..32
-            seq_val = struct.unpack("!I", raw_pkt[24:28])[0]
-            ack_val = struct.unpack("!I", raw_pkt[28:32])[0]
-            self.assertEqual(seq_val, 1234567)
-            self.assertEqual(ack_val, 7654321)
+        self.assertFalse(hasattr(spoofer, "send_with_fake_http_desync"))
+        with self.assertRaises(ModuleNotFoundError):
+            __import__("flowguard.badsum_injector")
 
     def test_is_host_in_whitelist_port_stripping(self):
         """Проверяет, что is_host_in_whitelist корректно очищает порты и IPv6 скобки."""
@@ -369,12 +339,10 @@ class TestAuditCycleFixes(unittest.TestCase):
         self.assertEqual(port, 8443)
         self.assertEqual(path, "/test/path")
 
-    def test_calc_tcp_checksum_rfc793_zero_mapping(self):
-        """Проверяет, что calc_tcp_checksum преобразует вычисленный ноль в 0xFFFF по RFC 793."""
-        from flowguard.badsum_injector import calc_tcp_checksum
-        with patch("flowguard.badsum_injector.calc_ip_checksum", return_value=0):
-            c = calc_tcp_checksum("192.168.1.1", "192.168.1.2", b"\x00" * 20)
-            self.assertEqual(c, 0xFFFF)
+    def test_badsum_injector_module_removed(self):
+        """Прямой WinDivert-инжектор badsum_injector удалён в Фазе 2."""
+        with self.assertRaises(ModuleNotFoundError):
+            __import__("flowguard.badsum_injector")
 
 
 if __name__ == "__main__":

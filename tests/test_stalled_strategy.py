@@ -64,7 +64,7 @@ class TestStalledStrategy(unittest.TestCase):
         self.proxy.config.set_override('auto_strategy', False)
         self.assertEqual(self.choose(), 'combo_tlsrec_tcpsplit')
         self.proxy.config.set_override('auto_strategy', True)
-        self.proxy.strategy_engine.configure_allowed(False, False, False)
+        self.proxy.strategy_engine.configure_allowed(False, False)
         self.assertEqual(self.choose(), 'direct')
 
     def test_domain_override_is_not_replaced(self):

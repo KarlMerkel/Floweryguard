@@ -514,7 +514,7 @@ FLOWEY_ART = [
 
 FLOWERY_BANNER = (
     "\033[1;95m  ╔══════════════════════════════════════════════════════════════════════════════╗\033[0m\n"
-    "\033[1;95m  ║   \033[1;93m✿ FLOWERY (GLUE) v1.4.0-dev.5\033[1;95m — Высокоэффективный обход DPI для Windows         ║\033[0m\n"
+    "\033[1;95m  ║   \033[1;93m✿ FLOWERY (GLUE) v1.4.0\033[1;95m — Высокоэффективный обход DPI для Windows         ║\033[0m\n"
     "\033[1;95m  ║   \033[90mYouTube 4K • Discord Voice & Экран • Сетевые онлайн-игры (Steam, P2P)\033[1;95m     ║\033[0m\n"
     "\033[1;95m  ╚══════════════════════════════════════════════════════════════════════════════╝\033[0m\n"
 )
@@ -531,9 +531,7 @@ class FloweryApp:
             enable_timestamps=self.config.enable_timestamps
         )
         cfg_mtu = getattr(self.config, "target_mtu", 1420)
-        self.mtu_mgr = MTUManager(
-            target_mtu=1380 if cfg_mtu == 1420 else cfg_mtu
-        )
+        self.mtu_mgr = MTUManager(target_mtu=cfg_mtu)
         self.proxy_mgr = SystemProxyManager(
             proxy_address=f"{self.config.proxy_host}:{self.config.proxy_port}",
             proxy_override=build_proxy_override(
@@ -547,26 +545,39 @@ class FloweryApp:
         if hasattr(self.proxy_server, "strategy_engine") and self.proxy_server.strategy_engine:
             self.proxy_server.strategy_engine.set_network_context(self.current_network_fp)
         self.detector = NetworkDetector()
-        self.voice_helper = VoiceHelper(
+        self.packet_engine = VoiceHelper(
             fooling="none",
             autottl=False,
             autottl_delta=self.config.packet_desync_autottl_delta,
             ttl=self.config.packet_desync_ttl if not self.config.packet_desync_autottl else 0,
-            repeats=6,
+            repeats=self.config.packet_desync_repeats,
             tcp_desync=self.config.packet_desync_tcp,
             fake_tls_file=self.config.packet_desync_fake_tls,
+            split_seqovl=self.config.packet_desync_split_seqovl,
             mode=self.config.mode_kind,
             tcp_fooling=self.config.packet_desync_fooling,
             tcp_autottl=self.config.packet_desync_autottl,
             tcp_ttl=self.config.packet_desync_ttl,
-            udp_filter="19294-19344,50000-65535",
+        )
+        self.voice_helper = self.packet_engine
+        try:
+            from flowguard.tg_ws_proxy import TGWSProxyServer
+        except ImportError:
+            from Floweryguard.tg_ws_proxy import TGWSProxyServer
+        self.tg_ws_proxy = TGWSProxyServer(
+            host=self.config.tg_ws_host,
+            port=self.config.tg_ws_port,
+            dc_ip_raw=self.config.tg_ws_dc_ip,
+            fallback_tcp=self.config.tg_ws_fallback_tcp,
+            connect_timeout=self.config.tg_ws_connect_timeout,
         )
         self.power_watchdog = PowerWatchdog(self)
         self.tray_icon = FloweryTrayIcon(
             app_name="Flowery (Glue)",
             on_exit_callback=lambda: self.cleanup(force=True),
             get_profile_name_callback=lambda: self.active_profile_name,
-            on_power_event_callback=self.power_watchdog.on_power_broadcast
+            on_power_event_callback=self.power_watchdog.on_power_broadcast,
+            on_connect_tg_callback=self.open_telegram_proxy,
         )
         self._is_active = False
         self._cleanup_lock = threading.Lock()
@@ -596,7 +607,7 @@ class FloweryApp:
 
             if getattr(self.config, "clamp_mss", True) and is_admin():
                 cfg_mtu = getattr(self.config, "target_mtu", 1420)
-                self.mtu_mgr.target_mtu = 1380 if cfg_mtu == 1420 else cfg_mtu
+                self.mtu_mgr.target_mtu = cfg_mtu
                 self.mtu_mgr.apply_mtu()
             elif not getattr(self.config, "clamp_mss", True) and is_admin():
                 self.mtu_mgr.restore_mtu()
@@ -613,18 +624,29 @@ class FloweryApp:
             if self.config.auto_system_proxy:
                 self.proxy_mgr.enable()
 
-            # Обновление режима десинхронизации пакетов winws при смене профиля
+            # Обновление режима десинхронизации пакетов winws/winws2 при смене профиля
+            new_mode = self.config.mode_kind
+            new_tcp_desync = self.config.packet_desync_tcp
             new_fooling = self.config.packet_desync_fooling
-            if new_fooling != self.voice_helper.tcp_fooling:
+            if hasattr(self.voice_helper, "apply_profile"):
+                self.voice_helper.apply_profile(
+                    mode=new_mode,
+                    tcp_desync=new_tcp_desync,
+                    tcp_fooling=new_fooling,
+                )
+            elif (
+                new_mode != self.voice_helper.mode
+                or new_tcp_desync != self.voice_helper.tcp_desync
+                or new_fooling != self.voice_helper.tcp_fooling
+            ):
+                self.voice_helper.mode = new_mode
+                self.voice_helper.tcp_desync = new_tcp_desync
                 self.voice_helper.tcp_fooling = new_fooling
                 if self.voice_helper.is_running() and self.voice_helper.managed_by_us:
-                    logger.info(f"Динамическая смена TCP fooling winws: -> {new_fooling}")
-                    # Закрываем WinDivert handle до перезапуска winws.
-                    try:
-                        from flowguard.badsum_injector import get_badsum_controller
-                        get_badsum_controller().close()
-                    except Exception as e:
-                        logger.debug("[Main] badsum controller close exception: %s", e)
+                    logger.info(
+                        f"Динамическая смена режима winws/winws2: mode={new_mode}, "
+                        f"tcp_desync={new_tcp_desync}, tcp_fooling={new_fooling}"
+                    )
                     self.voice_helper.stop()
                     self.voice_helper.start()
 
@@ -637,15 +659,15 @@ class FloweryApp:
             if self.quic_blocker.is_rule_present():
                 self.quic_blocker.unblock_quic()
                 print("  \033[92m[+]\033[0m Правило блокировки QUIC удалено из Windows Firewall")
-            if self.ttl_mgr.restore_ttl():
+            if self.ttl_mgr.restore_ttl(force=True):
                 print("  \033[92m[+]\033[0m Значение DefaultTTL восстановлено")
-            if self.mtu_mgr.restore_mtu():
+            if self.mtu_mgr.restore_mtu(force=True):
                 print("  \033[92m[+]\033[0m Значение MTU сетевых адаптеров восстановлено")
             self.dns_mgr.restore_dns(force_all=True)
             print("  \033[92m[+]\033[0m Сетевые DNS возвращены к DHCP")
         else:
             print("  \033[93m[!]\033[0m Для сброса брандмауэра и TTL требуются права Администратора")
-        self.voice_helper.stop()
+        self.voice_helper.stop(force=True)
         print("\033[92m[+] Все параметры успешно возвращены к дефолтным значениям.\033[0m")
 
     def run_tests_tool(self) -> None:
@@ -670,6 +692,17 @@ class FloweryApp:
 
         try:
             test_proxy_connection(self.config.proxy_host, self.config.proxy_port)
+            try:
+                from flowguard.voice_probe import format_voice_report, run_voice_diagnostics
+            except ImportError:
+                from Floweryguard.voice_probe import format_voice_report, run_voice_diagnostics
+            voice_rep = run_voice_diagnostics(
+                proxy_host=self.config.proxy_host,
+                proxy_port=self.config.proxy_port,
+                bin_dir=self.packet_engine.bin_dir,
+                use_proxy=True,
+            )
+            print(format_voice_report(voice_rep))
         finally:
             if not proxy_already_running:
                 self.proxy_server.stop()
@@ -946,13 +979,25 @@ class FloweryApp:
                 logger.debug("[Calibration] input exit error: %s", e)
 
     def run_calibration(self, mode: str = "full", interactive: bool = False) -> None:
-        """Запуск калибровки и ускоренного обучения ML-движка Flowery."""
-        from flowguard.calibration import StrategyCalibrator, FULL_CALIBRATION_DOMAINS
-        mode_desc = "Быстрая (10 сервисов)" if mode == "fast" else f"Полная ({len(FULL_CALIBRATION_DOMAINS)} сервисов)"
+        """Запуск калибровки (user-space + при правах Администратора автосинтез winws2 /24)."""
+        from flowguard.calibration import (
+            StrategyCalibrator,
+            FAST_CALIBRATION_DOMAINS,
+            FULL_CALIBRATION_DOMAINS,
+            print_calibration_report,
+        )
+        from flowguard.dns_router import DNSRouter
+        mode_desc = (
+            f"Быстрая ({len(FAST_CALIBRATION_DOMAINS)} сервисов)"
+            if mode == "fast"
+            else f"Полная ({len(FULL_CALIBRATION_DOMAINS)} сервисов)"
+        )
         print(f"\n\033[96m[*] Запуск калибровки: {mode_desc}...\033[0m\n")
 
         engine = self.proxy_server.strategy_engine if hasattr(self, "proxy_server") and self.proxy_server else None
-        calibrator = StrategyCalibrator(engine=engine, max_workers=16)
+        router = DNSRouter(timeout=2.5, hedge_delay=0.25)
+        calibrator = StrategyCalibrator(engine=engine, max_workers=16, dns_router=router)
+        do_packet = bool(is_admin() and hasattr(self, "packet_engine") and self.packet_engine.is_v2)
 
         last_len = [0]
 
@@ -969,47 +1014,27 @@ class FloweryApp:
             last_len[0] = len(line)
 
         t_start = time.time()
-        report = calibrator.run_calibration(mode=mode, progress_callback=on_progress, reset_cancel=True)
+        try:
+            report = calibrator.run_calibration(
+                mode=mode,
+                progress_callback=on_progress,
+                reset_cancel=True,
+                synthesize_packet_seeds=do_packet,
+                bin_dir=self.packet_engine.bin_dir if do_packet else None,
+                network=self.current_network_fp or "default",
+                split_seqovl=self.config.packet_desync_split_seqovl,
+                repeats=self.config.packet_desync_repeats,
+            )
+        finally:
+            router.close()
         elapsed = time.time() - t_start
         print("\n")
-
-        ranked = report.get("ranked_strategies", [])
+        print_calibration_report(report, elapsed)
         winner = report.get("winning_strategy", "combo_tlsrec_tcpsplit")
-
-        print("\033[1;92m" + "=" * 74 + "\033[0m")
-        print(f"\033[1;97m       РЕЗУЛЬТАТЫ КАЛИБРОВКИ ML ({elapsed:.1f} сек, {report.get('completed_probes', 0)} проверок)\033[0m")
-        print("\033[1;92m" + "=" * 74 + "\033[0m\n")
-        print(f"  {'Стратегия':<24} {'Успех':<14} {'Ср. пинг':<10} {'Доменов выиграно':<18} {'Рейтинг'}")
-        print("  " + "-" * 72)
-
-        for i, r in enumerate(ranked):
-            s_name = r["strategy"]
-            rate_str = f"{r['success_rate']:.1f}% ({r['success_count']}/{r['total_count']})"
-            lat_str = f"{r['avg_latency']:.0f} ms" if r["success_count"] > 0 else "—"
-            won_str = str(r["domains_won"])
-
-            if r["success_rate"] >= 90.0:
-                stars = "\033[92m★★★★★\033[0m"
-            elif r["success_rate"] >= 75.0:
-                stars = "\033[92m★★★★☆\033[0m"
-            elif r["success_rate"] >= 50.0:
-                stars = "\033[93m★★★☆☆\033[0m"
-            elif r["success_rate"] >= 25.0:
-                stars = "\033[91m★★☆☆☆\033[0m"
-            else:
-                stars = "\033[91m★☆☆☆☆\033[0m"
-
-            marker = "\033[1;92m🏆 [ЛИДЕР]\033[0m" if i == 0 else ""
-            print(f"  {s_name:<24} {rate_str:<14} {lat_str:<10} {won_str:<18} {stars} {marker}")
-
-        print("\n\033[92m[+] База знаний ML-движка успешно обучена и сохранена в strategy_scores.json!\033[0m")
-        print(f"\033[96m[+] Оптимальная универсальная стратегия: \033[1;97m{winner}\033[0m\n")
-
         # Сохранение победителя
         self.config.set_value("strategy", "default_strategy", winner)
+        self.config.set_override("default_strategy", winner)
         self.config.save()
-        if hasattr(self, "proxy_server") and self.proxy_server:
-            self.proxy_server.strategy_executor = winner
 
         if interactive:
             try:
@@ -1179,7 +1204,7 @@ class FloweryApp:
         sep = "[90m" + "-" * 50 + "[0m"
 
         right_lines = [
-            "[1;97mМЕНЕДЖЕР СЛУЖБ FLOWERY v1.4.0-dev.5 (GLUE)[0m",
+            "[1;97mМЕНЕДЖЕР СЛУЖБ FLOWERY v1.4.0 (GLUE)[0m",
             f"   {status_line}",
             f"   [90mПрофиль:[0m [96m{self.active_profile_name}[0m",
         ]
@@ -1212,6 +1237,7 @@ class FloweryApp:
             "   [93m17.[0m [97mОбновить базу доменов    [0m [90m(онлайн sync)[0m",
             "   [93m18.[0m [97mОтправить лог разработчику[0m [92m[Поддержка][0m",
             "   [93m19.[0m [97mЖивой журнал соединений[0m",
+            "   [93m20.[0m [97mПодключить Telegram[0m        [96m[TG WS -> Прокси][0m",
             "",
             sep,
             "   [93m0.[0m [97mВыход (с восстановлением системы)[0m",
@@ -1262,7 +1288,7 @@ class FloweryApp:
             self.render_menu()
             choice = ""
             try:
-                choice = input("\033[1;93mВыберите пункт (0-19):\033[0m ").strip()
+                choice = input("\033[1;93mВыберите пункт (0-20):\033[0m ").strip()
             except EOFError:
                 try:
                     sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
@@ -1399,9 +1425,34 @@ class FloweryApp:
                     logger.warning('[Журнал] Не удалось открыть отдельное окно')
                     print('Не удалось открыть окно журнала. Файл доступен через пункт 16.')
                     time.sleep(1.5)
+            elif choice == "20":
+                self.open_telegram_proxy(interactive=True)
             else:
-                print("\033[91mНеверный выбор. Введите число от 0 до 19.\033[0m")
+                print("\033[91mНеверный выбор. Введите число от 0 до 20.\033[0m")
                 time.sleep(1.0)
+
+    def open_telegram_proxy(self, interactive: bool = False) -> bool:
+        """Запускает локальный TG WS Proxy (если не запущен) и открывает окно прокси в Telegram."""
+        try:
+            from flowguard.tg_ws_proxy import build_tg_socks_link, open_tg_proxy_dialog
+        except ImportError:
+            from Floweryguard.tg_ws_proxy import build_tg_socks_link, open_tg_proxy_dialog
+
+        tg = getattr(self, "tg_ws_proxy", None)
+        if tg is not None and not tg.is_running:
+            tg.start()
+        host = tg.host if tg is not None else self.config.tg_ws_host
+        port = tg.port if tg is not None else self.config.tg_ws_port
+        link = build_tg_socks_link(host, port)
+        ok = open_tg_proxy_dialog(host, port)
+        if interactive:
+            if ok:
+                print(f"\033[92m[+] Открыто окно прокси в Telegram: {link}\033[0m")
+                print("    Нажмите «Подключить прокси» в окне Telegram.")
+            else:
+                print(f"\033[93m[!] Не удалось автоматически открыть Telegram. Ссылка: {link}\033[0m")
+            time.sleep(1.5)
+        return ok
 
     def print_banner(self) -> None:
         """Отображает цветной стартовый баннер с автоматической подгонкой под ширину экрана."""
@@ -1414,7 +1465,7 @@ class FloweryApp:
         print("\033[95m" + flower.strip("\n") + "\033[0m")
         print("\033[96m" + GLUE_ASCII.strip("\n") + "\033[0m")
         indent = max(0, (min(cols, 80) - 47) // 2)
-        print("\033[1;97m" + " " * indent + "FLOWERY (GLUE) v1.4.0-dev.5 — ОБХОД DPI ДЛЯ ТЕТЕРИНГА\033[0m")
+        print("\033[1;97m" + " " * indent + "FLOWERY (GLUE) v1.4.0 — ОБХОД DPI ДЛЯ ТЕТЕРИНГА\033[0m")
         print("\033[90m" + " " * indent + "YouTube 4K • Discord Voice & Экран • Сетевые онлайн-игры\033[0m\n")
 
     def run_status(self) -> None:
@@ -1436,7 +1487,15 @@ class FloweryApp:
         print(f"  - Пакетный десинк: \033[93m{self.voice_helper.fooling}\033[0m (AutoTTL: \033[93m{self.voice_helper.autottl_delta if self.voice_helper.autottl else 'выкл'}\033[0m, SeqOvl: \033[93m{self.voice_helper.split_seqovl}b\033[0m)")
         print(f"  - Маршрутизация IPv6: \033[93m{self.config.ipv6_mode.upper()}\033[0m (профиль: {self.active_profile_name})")
         print(f"  - Multi-DoH Harvester: \033[92mАКТИВЕН\033[0m (Anycast Cloudflare, Google, Quad9)")
-        print(f"  - MTU/MSS Clamping: \033[93m{getattr(self.mtu_mgr, 'target_mtu', 1380)} (активно: {self.mtu_mgr._applied})\033[0m | ECH Stripping: \033[93m{'ВКЛ' if getattr(self.config, 'strip_ech', False) else 'ВЫКЛ'}\033[0m | TLS Padding: \033[93m{'ВКЛ' if getattr(self.config, 'tls_padding', False) else 'ВЫКЛ'}\033[0m")
+        print(f"  - MTU/MSS Clamping: \033[93m{getattr(self.mtu_mgr, 'target_mtu', 1380)} (активно: {self.mtu_mgr._applied})\033[0m")
+        tg_st = getattr(self, "tg_ws_proxy", None)
+        if tg_st is not None:
+            tg_label = (
+                f"\033[92mАКТИВЕН\033[0m ({tg_st.tg_link})"
+                if tg_st.is_running
+                else f"\033[90mВЫКЛ\033[0m (порт {self.config.tg_ws_port})"
+            )
+            print(f"  - Telegram WS Proxy: {tg_label}")
         print()
 
     def cleanup(self, force: bool = False) -> bool:
@@ -1463,6 +1522,8 @@ class FloweryApp:
             if self.proxy_mgr._is_active:
                 attempt("системный прокси", self.proxy_mgr.disable)
             attempt("локальный прокси", self.proxy_server.stop)
+            if getattr(self, "tg_ws_proxy", None) is not None:
+                attempt("Telegram WS Proxy", self.tg_ws_proxy.stop)
             attempt("голосовой помощник", self.voice_helper.stop)
             attempt("трей", self.tray_icon.stop)
             if self.quic_blocker._blocked:
@@ -1490,6 +1551,122 @@ class FloweryApp:
                 logger.info("Службы остановлены, применённые настройки восстановлены")
                 print("[+] Службы остановлены, применённые настройки восстановлены.")
             return self._cleaned_up
+
+    def _run_auto_synthesis(self, limit: int = 24, timeout: float = 1.8):
+        """Запускает быстрый остаточный турнир winws2 и обновляет subnet_memory.json + flowery-seeds.lua."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        try:
+            from flowguard.calibration import FAST_CALIBRATION_DOMAINS
+            from flowguard.dns_router import DNSRouter
+            from flowguard.strategy_synthesizer import TargetSpec, run_live_winws2_synthesis, select_canary_targets
+        except ImportError:
+            from Floweryguard.calibration import FAST_CALIBRATION_DOMAINS
+            from Floweryguard.dns_router import DNSRouter
+            from Floweryguard.strategy_synthesizer import TargetSpec, run_live_winws2_synthesis, select_canary_targets
+
+        router = DNSRouter(timeout=2.0, hedge_delay=0.25)
+        raw_targets = []
+        try:
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                futs = {ex.submit(router.resolve, d): d for d in FAST_CALIBRATION_DOMAINS}
+                for fut in as_completed(futs):
+                    dom = futs[fut]
+                    try:
+                        ips = fut.result()
+                    except Exception:
+                        ips = []
+                    if ips:
+                        raw_targets.append(TargetSpec(host=dom, ip=ips[0]))
+        finally:
+            try:
+                router.close()
+            except Exception:
+                pass
+        canary = select_canary_targets(raw_targets, limit=limit)
+        base_dir = get_app_base_dir()
+        mem_path = os.path.join(base_dir, "subnet_memory.json")
+        seeds_path = os.path.join(base_dir, "flowery-seeds.lua")
+        net_fp = self.current_network_fp or "default"
+        report = run_live_winws2_synthesis(
+            bin_dir=self.packet_engine.bin_dir,
+            targets=canary,
+            network=net_fp,
+            memory_path=mem_path,
+            seeds_lua_path=seeds_path,
+            timeout=timeout,
+            split_seqovl=self.config.packet_desync_split_seqovl,
+            repeats=self.config.packet_desync_repeats,
+        )
+        return report, mem_path, seeds_path
+
+    def _ensure_packet_seeds(self, quiet: bool = False, max_age_seconds: float = 86400.0) -> bool:
+        """Автоматически готовит flowery-seeds.lua перед запуском winws2 (без ручных флагов)."""
+        try:
+            if os.environ.get("FLOWERY_NO_AUTO_SYNTH") == "1":
+                return False
+            if not getattr(self.config, "auto_strategy", True):
+                return False
+            if not getattr(self.voice_helper, "is_v2", False):
+                return False
+            if str(getattr(self.voice_helper, "mode", "proxy")).lower() not in ("packet", "hybrid"):
+                return False
+            if not is_admin():
+                return False
+            try:
+                from flowguard.packet_engine import is_system_winws_running
+            except ImportError:
+                from Floweryguard.packet_engine import is_system_winws_running
+            if is_system_winws_running():
+                return False
+
+            import time
+            base_dir = get_app_base_dir()
+            mem_path = os.path.join(base_dir, "subnet_memory.json")
+            seeds_path = os.path.join(base_dir, "flowery-seeds.lua")
+            bundled_seeds = os.path.join(self.voice_helper.lua_dir, "flowery-seeds.lua")
+            net_fp = self.current_network_fp or "default"
+            now = time.time()
+
+            # 1. Быстрый экспорт из уже накопленной памяти subnet_memory.json (0 мс сетевых проб).
+            if os.path.exists(mem_path):
+                seeds_fresh = os.path.exists(seeds_path) and (now - os.path.getmtime(seeds_path) <= max_age_seconds)
+                if seeds_fresh and os.path.getmtime(seeds_path) >= os.path.getmtime(mem_path):
+                    return False
+                try:
+                    from flowguard.strategy_synthesizer import SubnetStrategyMemory
+                except ImportError:
+                    from Floweryguard.strategy_synthesizer import SubnetStrategyMemory
+                mem = SubnetStrategyMemory(path=mem_path)
+                if mem.export_seeds_for_network(net_fp, now=now):
+                    count = mem.write_lua_seeds(seeds_path, network=net_fp, now=now)
+                    logger.info("[Main] Автоэкспорт flowery-seeds.lua из subnet_memory.json (%d /24-подсетей)", count)
+                    return True
+
+            # 2. Если свежие сиды уже есть (рядом с EXE или внутри zapret_bin/lua) — не задерживаем старт.
+            for candidate in (seeds_path, bundled_seeds):
+                if os.path.exists(candidate) and (now - os.path.getmtime(candidate) <= max_age_seconds):
+                    return False
+
+            # 3. Первый холодный запуск или устаревшие сиды (>24 ч): быстрый канареечный автоподбор.
+            if not quiet:
+                print("\033[96m[*] Автоподбор стратегий winws2 для текущей сети (один раз при старте)...\033[0m")
+            logger.info("[Main] Запуск автоматического канареечного синтеза flowery-seeds.lua (сеть=%s)", net_fp)
+            report, _, _ = self._run_auto_synthesis(limit=16, timeout=1.4)
+            logger.info(
+                "[Main] Автосинтез завершён за %.0f мс: проб=%d, /24-подсетей=%d",
+                report.elapsed_ms,
+                report.probes_executed,
+                len(report.subnet_assignments),
+            )
+            if not quiet:
+                print(
+                    f"\033[92m[+] Автоподбор завершён за {report.elapsed_ms:.0f} мс "
+                    f"({len(report.subnet_assignments)} /24-подсетей запомнено)\033[0m"
+                )
+            return bool(report.subnet_assignments)
+        except Exception as exc:
+            logger.warning("[Main] Пропуск автоподбора flowery-seeds.lua: %s", exc)
+            return False
 
     def start_services(self, quiet: bool = False) -> bool:
         """Запуск полного комплекса Flowery служб без блокировки потока."""
@@ -1570,20 +1747,38 @@ class FloweryApp:
         if self.config.enable_custom_dns and hasattr(self.proxy_server, "dns_failover") and self.proxy_server.dns_failover:
             self.proxy_server.dns_failover.check_primary_startup()
 
-        # 4. Discord Voice UDP Helper (десинхронизация портов 19294-19344, 50000-65535 [Сетевые онлайн-игры / P2P])
-        # ВАЖНО: запускается ДО прокси-сервера, чтобы winws.exe успел загрузить WinDivert64.sys
-        # в ядро и появиться в tasklist. Иначе badsum_injector в потоках прокси может попытаться
-        # открыть второй WinDivert handle одновременно с winws — это вызывает BSOD.
+        # 4. Discord Voice UDP Helper (winws2.exe с точечными --wf-raw-part фильтрами).
+        # ВАЖНО: запускается ДО прокси-сервера, чтобы winws2 успел загрузить WinDivert64.sys
+        # в ядро и появиться в списке процессов до первых клиентских подключений.
         if self.config.discord_voice_udp:
-            self.voice_helper.start()
-            logger.info("[Main] VoiceHelper запущен")
-            # Даём WinDivert64.sys полностью инициализироваться в ядре перед запуском прокси
-            import time
-            time.sleep(0.8)
+            self._ensure_packet_seeds(quiet=quiet)
+            if self.voice_helper.start():
+                logger.info("[Main] VoiceHelper запущен")
+                # Даём WinDivert64.sys полностью инициализироваться в ядре перед запуском прокси
+                import time
+                time.sleep(0.8)
+            else:
+                logger.warning(
+                    "[Main] VoiceHelper не запустился — переключение на user-space прокси без двойного ожидания"
+                )
+                if hasattr(self.voice_helper, "apply_profile"):
+                    self.voice_helper.apply_profile(mode="proxy", tcp_desync=False)
+                else:
+                    self.voice_helper.mode = "proxy"
+                    self.voice_helper.tcp_desync = False
 
         # 5. Запуск прокси сервера
         self.proxy_server.start()
         logger.info("[Main] DPIBypassProxy запущен на %s:%s", self.config.proxy_host, self.config.proxy_port)
+
+        # 5.1. Встроенный Telegram WebSocket-прокси (аналог Flowseal/tg-ws-proxy)
+        if getattr(self.config, "tg_ws_enabled", True) and getattr(self, "tg_ws_proxy", None) is not None:
+            if self.tg_ws_proxy.start():
+                if not quiet:
+                    print(f"\033[92m[+] Telegram WS Proxy активен: {self.tg_ws_proxy.host}:{self.tg_ws_proxy.port}\033[0m")
+                    print(f"    \033[90m-> Подключение в Telegram: {self.tg_ws_proxy.tg_link}\033[0m")
+            elif not quiet:
+                print(f"\033[93m[!] Telegram WS Proxy не смог занять порт {self.tg_ws_proxy.port}\033[0m")
 
         # 6. Автоматическая привязка системного прокси
         if self.config.auto_system_proxy:
@@ -1656,21 +1851,25 @@ def main():
     parser.add_argument("--profile", type=str, default=None, help="Выбрать профиль сети (tethering, home_wifi, strict_whitelist, clean_gaming)")
     parser.add_argument("--status", action="store_true", help="Показать текущий статус сетевых параметров")
     parser.add_argument("--test", action="store_true", help="Проверить доступность заблокированных сайтов")
+    parser.add_argument("--test-voice", action="store_true", help="Диагностика транспорта Discord Voice уровня 1 (Gateway WS Hello, media TLS, STUN UDP)")
+    parser.add_argument("--test-tg-ws", action="store_true", help="Проверка встроенного Telegram WebSocket-прокси (kws2/kws4 /apiws)")
+    parser.add_argument("--open-tg-proxy", action="store_true", help="Открыть в Telegram окно подключения локального TG WS-прокси")
     parser.add_argument("--detect", action="store_true", help="Автоматический анализ типа ограничений сети")
     parser.add_argument("--fix-ttl", action="store_true", help="Только зафиксировать TTL")
     parser.add_argument("--clean", "--reset", dest="clean", action="store_true", help="Сбросить все системные настройки Windows (прокси, firewall, TTL, DNS) без запуска")
     parser.add_argument("--strategy", type=str, default=None, help="Принудительно зафиксировать стратегию обхода (combo_tlsrec_tcpsplit, multi_split, tcp_split_sni_mid, boringssl_split и др.)")
     parser.add_argument("--no-auto-strategy", action="store_true", help="Отключить адаптивный автоподбор стратегий Thompson Sampling")
     parser.add_argument("--calibrate", choices=["quick", "fast", "full"], nargs="?", const="full", default=None, help="Калибровка и экспресс-обучение ML-модели на базе сайтов (quick: 10 сайтов, full: 110+ сайтов)")
+    parser.add_argument("--synthesize", action="store_true", help="Быстрый автосинтез слотов winws2 и обновление памяти подсетей /24 (flowery-seeds.lua)")
     parser.add_argument("extra_args", nargs="*", help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
 
     # СТРОГАЯ ПРОВЕРКА ПРАВ АДМИНИСТРАТОРА (для меню, служб и TTL; для сброса/статуса/тестов не требуется)
-    if not (args.status or args.detect or args.test or args.calibrate or args.clean):
+    if not (args.status or args.detect or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.calibrate or args.clean):
         check_admin_or_elevate(auto_elevate=True)
 
     # Одиночный экземпляр: авто-перезапуск старых копий без необходимости ручного вызова stop.bat
-    if not (args.clean or args.status or args.test or args.detect or args.fix_ttl or args.calibrate):
+    if not (args.clean or args.status or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.detect or args.fix_ttl or args.calibrate or args.synthesize):
         if not acquire_single_instance_mutex():
             print("[*] Flowery уже запущен. Сначала завершите предыдущий экземпляр через меню или Ctrl+C.")
             return
@@ -1687,10 +1886,20 @@ def main():
             print(f"\033[91m[!] Профиль '{args.profile}' не найден. Доступные: {list(app.profile_mgr.get_all_profiles().keys())}\033[0m")
 
     if args.strategy:
-        app.config.set_override("default_strategy", args.strategy)
-        app.config.set_override("auto_strategy", False)
-        app.proxy_server.strategy_engine.enabled = False
-        print(f"\033[93m[*] Принудительно зафиксирована стратегия: {args.strategy}\033[0m")
+        try:
+            from flowguard.strategy import ALL_STRATEGIES
+        except ImportError:
+            from Floweryguard.strategy import ALL_STRATEGIES
+        if args.strategy not in ALL_STRATEGIES:
+            print(
+                f"\033[91m[!] Неизвестная стратегия '{args.strategy}'. "
+                f"Допустимые: {', '.join(ALL_STRATEGIES)}\033[0m"
+            )
+        else:
+            app.config.set_override("default_strategy", args.strategy)
+            app.config.set_override("auto_strategy", False)
+            app.proxy_server.strategy_engine.enabled = False
+            print(f"\033[93m[*] Принудительно зафиксирована стратегия: {args.strategy}\033[0m")
     elif args.no_auto_strategy:
         app.config.set_override("auto_strategy", False)
         app.proxy_server.strategy_engine.enabled = False
@@ -1720,6 +1929,19 @@ def main():
     if args.clean:
         app.print_banner()
         app.reset_system()
+    elif args.synthesize:
+        app.print_banner()
+        if not is_admin():
+            print("\033[93m[!] Для --synthesize требуются права Администратора (winws2/WinDivert)\033[0m")
+        else:
+            print("\033[96m[*] Быстрый автосинтез winws2 (двухстадийный остаточный турнир)...\033[0m")
+            report, mem_path, seeds_path = app._run_auto_synthesis(limit=24, timeout=1.8)
+            print(
+                f"\033[92m[+] Автосинтез завершён за {report.elapsed_ms:.0f} мс: "
+                f"проб={report.probes_executed}, /24-подсетей={len(report.subnet_assignments)}\033[0m"
+            )
+            print(f"    -> Память: {mem_path}")
+            print(f"    -> Lua seeds: {seeds_path}")
     elif args.calibrate:
         app.print_banner()
         cal_mode = "fast" if args.calibrate in ("quick", "fast") else "full"
@@ -1733,6 +1955,50 @@ def main():
     elif args.test:
         app.print_banner()
         app.run_tests_tool()
+    elif args.test_voice:
+        app.print_banner()
+        try:
+            from flowguard.voice_probe import format_voice_report, run_voice_diagnostics
+        except ImportError:
+            from Floweryguard.voice_probe import format_voice_report, run_voice_diagnostics
+        import socket as _sock
+        proxy_up = False
+        try:
+            with _sock.create_connection((app.config.proxy_host, app.config.proxy_port), timeout=0.5):
+                proxy_up = True
+        except OSError:
+            proxy_up = False
+        rep = run_voice_diagnostics(
+            proxy_host=app.config.proxy_host,
+            proxy_port=app.config.proxy_port,
+            bin_dir=app.packet_engine.bin_dir,
+            use_proxy=proxy_up,
+        )
+        print(format_voice_report(rep))
+        sys.exit(0 if rep.get("transport_ready") else 1)
+    elif args.test_tg_ws:
+        app.print_banner()
+        try:
+            from flowguard.tg_ws_proxy import build_tg_socks_link, parse_dc_ip_map, probe_tg_ws_endpoints
+        except ImportError:
+            from Floweryguard.tg_ws_proxy import build_tg_socks_link, parse_dc_ip_map, probe_tg_ws_endpoints
+        print("[*] Проверка Telegram WebSocket (wss://kws*.web.telegram.org/apiws)...")
+        dc_map = parse_dc_ip_map(app.config.tg_ws_dc_ip)
+        results = probe_tg_ws_endpoints(dcs=(2, 4), dc_ip_map=dc_map, timeout=3.0)
+        for item in results:
+            mark = "\033[92m+\033[0m" if item.ok else "\033[91m-\033[0m"
+            info = item.status if item.ok else item.error
+            print(f"  [{mark}] DC{item.dc} {item.host:<24} ({item.ip:<15}) {item.latency_ms:4d} мс — {info}")
+        print(f"    Ссылка для Telegram: {build_tg_socks_link(app.config.tg_ws_host, app.config.tg_ws_port)}")
+        sys.exit(0 if results and all(r.ok for r in results) else 1)
+    elif args.open_tg_proxy:
+        app.print_banner()
+        ok = app.open_telegram_proxy(interactive=False)
+        if ok:
+            print(f"\033[92m[+] Открыто окно прокси в Telegram: {app.tg_ws_proxy.tg_link}\033[0m")
+        else:
+            print(f"\033[93m[!] Не удалось открыть Telegram. Ссылка: {app.tg_ws_proxy.tg_link}\033[0m")
+        sys.exit(0 if ok else 1)
     elif args.fix_ttl:
         app.print_banner()
         if is_admin():

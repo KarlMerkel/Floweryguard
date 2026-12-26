@@ -33,9 +33,9 @@ class TestSpeedOptimizations(unittest.TestCase):
     def tearDown(self):
         _RESOLVED_IPS_CACHE.clear()
 
-    def test_early_connect_config_default(self):
-        """Проверка значения early_connect по умолчанию (True)."""
-        self.assertTrue(self.config.early_connect)
+    def test_early_connect_config_removed(self):
+        """Проверка, что неиспользуемый флаг early_connect удалён из Config."""
+        self.assertFalse(hasattr(self.config, "early_connect"))
 
     def test_resolved_ips_cache_hit_and_ttl(self):
         """Проверка кэширования кандидатов IP и соблюдения TTL 300 секунд."""

@@ -109,14 +109,15 @@ def verify_tls_route(host, port, ip, strategy, timeout):
 class RecoveryRoutes:
     """Общий ограниченный поиск и отдельный кэш проверенных TLS-кандидатов."""
 
-    def __init__(self, probe=None, clock=time.monotonic, evidence=None):
+    def __init__(self, probe=None, clock=time.monotonic, evidence=None, max_pending=16):
         self._probe = probe
         self._evidence = evidence
         self._clock = clock
         self._lock = threading.Lock()
         self._scheduler = ProbeScheduler(self._scheduled_probe)
-        self._background_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='RouteRecoveryControl')
-        self._background = None
+        self._background_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='RouteRecoveryControl')
+        self._background_tasks = {}
+        self._max_pending = max(1, int(max_pending))
         self._states = OrderedDict()
         self._generation = 0
         self._closed = False
@@ -233,13 +234,30 @@ class RecoveryRoutes:
                     if not state['pending_ips'][ip]:
                         del state['pending_ips'][ip]
 
-    def schedule(self, callback):
-        """Одна фоновая задача без очереди: обработчик передачи не ждёт сетевых проб."""
+    def schedule(self, callback, key=None):
+        """Ограниченный пул фоновых задач с дедупликацией по области (network, host, port)."""
         with self._lock:
-            if self._closed or (self._background is not None and not self._background.done()):
+            if self._closed:
                 return False
-            self._background = self._background_pool.submit(self._run_background, callback)
+            for task_key, future in list(self._background_tasks.items()):
+                if future.done():
+                    del self._background_tasks[task_key]
+            if len(self._background_tasks) >= self._max_pending:
+                return False
+            # Вызовы без ключа (обратная совместимость) ограничены одной задачей за раз;
+            # вызовы с key=(network, host, port) дедуплицируются по области и идут параллельно.
+            task_id = key
+            if task_id in self._background_tasks:
+                return False
+            self._background_tasks[task_id] = self._background_pool.submit(
+                self._run_background, callback)
             return True
+
+    def clear(self):
+        """Сбрасывает кэш проверенных маршрутов и инвалидирует активные поколения проб."""
+        with self._lock:
+            self._generation += 1
+            self._states.clear()
 
     @staticmethod
     def _run_background(callback):
@@ -252,8 +270,9 @@ class RecoveryRoutes:
         with self._lock:
             self._closed = True
             self._states.clear()
-            if self._background is not None:
-                self._background.cancel()
+            for future in self._background_tasks.values():
+                future.cancel()
+            self._background_tasks.clear()
         # Уже начатые пробы имеют общий короткий deadline; новых задач не будет.
         self._scheduler.close()
         self._background_pool.shutdown(wait=False)

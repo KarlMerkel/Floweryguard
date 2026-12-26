@@ -77,7 +77,7 @@ class TestRuntimeSettings(unittest.TestCase):
     def test_all_selection_paths_respect_disabled_techniques(self):
         with tempfile.TemporaryDirectory() as directory:
             selector = strategy.ThompsonStrategySelector(scores_file=os.path.join(directory, 'scores.json'))
-            selector.configure_allowed(False, False, False)
+            selector.configure_allowed(False, False)
             for host, kwargs in [('youtube.com', {}), ('cdn.discordapp.com', {}), ('example.com', {'is_whitelisted': True})]:
                 self.assertEqual(selector.select_strategy(host, **kwargs), 'direct')
                 self.assertEqual(selector.get_fallback_strategy(host, failed_strategy='combo_tlsrec_tcpsplit', **kwargs), 'direct')

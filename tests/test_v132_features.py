@@ -206,10 +206,10 @@ class TestV132Features(unittest.TestCase):
             self.assertFalse(mgr._applied)
 
     def test_config_v132_fields(self):
-        """Проверка наличия новых настроек в классе Config."""
+        """Проверка настроек в классе Config (мёртвые strip_ech/tls_padding удалены)."""
         cfg = Config("config.ini")
-        self.assertIsInstance(cfg.strip_ech, bool)
-        self.assertIsInstance(cfg.tls_padding, bool)
+        self.assertFalse(hasattr(cfg, "strip_ech"))
+        self.assertFalse(hasattr(cfg, "tls_padding"))
         self.assertIsInstance(cfg.clamp_mss, bool)
         self.assertIsInstance(cfg.target_mtu, int)
         self.assertEqual(cfg.target_mtu, 1420)

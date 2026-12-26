@@ -18,7 +18,7 @@ try:
     except ImportError:
         from flowguard import __version__
 except Exception:
-    __version__ = "1.4.0-dev.5"
+    __version__ = "1.4.0"
 
 logger = logging.getLogger("Flowery.Tray")
 
@@ -69,6 +69,7 @@ ID_TRAY_PROFILE_INFO = 1003
 ID_TRAY_SWITCH_PROFILE = 1004
 ID_TRAY_EXIT = 1005
 ID_TRAY_OPEN_LOG = 1006
+ID_TRAY_CONNECT_TG = 1007
 
 user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 shell32 = ctypes.windll.shell32 if sys.platform == "win32" else None
@@ -173,12 +174,14 @@ class FloweryTrayIcon:
         app_name: str = "Flowery (Glue)",
         on_exit_callback: Optional[Callable[[], None]] = None,
         get_profile_name_callback: Optional[Callable[[], str]] = None,
-        on_power_event_callback: Optional[Callable[[int], None]] = None
+        on_power_event_callback: Optional[Callable[[int], None]] = None,
+        on_connect_tg_callback: Optional[Callable[[], None]] = None
     ):
         self.app_name = app_name
         self.on_exit_callback = on_exit_callback
         self.get_profile_name_callback = get_profile_name_callback
         self.on_power_event_callback = on_power_event_callback
+        self.on_connect_tg_callback = on_connect_tg_callback
 
         self.hwnd = None
         self.h_icon = None
@@ -265,6 +268,9 @@ class FloweryTrayIcon:
                             open_current_log_file = None
                         if open_current_log_file:
                             open_current_log_file()
+                    elif cmd_id == ID_TRAY_CONNECT_TG:
+                        if self.on_connect_tg_callback:
+                            threading.Thread(target=self.on_connect_tg_callback, daemon=True).start()
                     elif cmd_id == ID_TRAY_EXIT:
                         self.stop()
                         if self.on_exit_callback:
@@ -378,6 +384,8 @@ class FloweryTrayIcon:
         is_vis = self.is_console_visible()
         console_text = "Скрыть окно консоли" if is_vis else "Показать окно консоли"
         user32.AppendMenuW(h_menu, MF_STRING, ID_TRAY_TOGGLE_CONSOLE, console_text)
+        if self.on_connect_tg_callback:
+            user32.AppendMenuW(h_menu, MF_STRING, ID_TRAY_CONNECT_TG, "Подключить Telegram (TG WS)")
         user32.AppendMenuW(h_menu, MF_STRING, ID_TRAY_OPEN_LOG, "Открыть файл логов сессии")
         user32.AppendMenuW(h_menu, MF_SEPARATOR, 0, None)
 

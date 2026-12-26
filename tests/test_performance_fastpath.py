@@ -90,13 +90,15 @@ class TestPerformanceOptimizations(unittest.TestCase):
         source = inspect.getsource(self.proxy._connect_target)
         self.assertIn("stagger_delay = 0.12", source)
 
-    def test_socket_buffers_scaled_to_512k(self):
-        """Проверка, что в сокетах сконфигурированы 512 КБ буферы для TCP Window Scaling."""
+    def test_socket_buffers_use_os_autotuning(self):
+        """Проверка, что сокеты не фиксируют SO_RCVBUF/SO_SNDBUF вручную, сохраняя auto-tuning ОС."""
         import inspect
         source_try_direct = inspect.getsource(self.proxy._try_direct_connect)
         source_handle_client = inspect.getsource(self.proxy._handle_client)
-        self.assertIn("524288", source_try_direct)
-        self.assertIn("524288", source_handle_client)
+        self.assertNotIn("SO_RCVBUF", source_try_direct)
+        self.assertNotIn("SO_SNDBUF", source_try_direct)
+        self.assertNotIn("SO_RCVBUF", source_handle_client)
+        self.assertNotIn("SO_SNDBUF", source_handle_client)
 
 
 if __name__ == "__main__":

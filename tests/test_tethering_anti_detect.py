@@ -37,26 +37,9 @@ class TestTetheringAntiDetect(unittest.TestCase):
         self.assertIn(b"HTTP/1.1 200 OK", resp_ct)
         self.assertIn(b"Microsoft Connect Test", resp_ct)
 
-    def test_mask_user_agent(self):
-        # Десктопный Windows User-Agent
-        req = (
-            b"GET / HTTP/1.1\r\n"
-            b"Host: example.com\r\n"
-            b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n"
-            b"Accept: */*\r\n\r\n"
-        )
-        masked = self.proxy._mask_user_agent(req)
-        self.assertNotIn(b"Windows NT", masked)
-        self.assertIn(b"Android 14; Mobile", masked)
-
-        # Мобильный User-Agent не должен ломаться
-        mob_req = (
-            b"GET / HTTP/1.1\r\n"
-            b"Host: example.com\r\n"
-            b"User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 16_5)\r\n\r\n"
-        )
-        unmasked = self.proxy._mask_user_agent(mob_req)
-        self.assertEqual(mob_req, unmasked)
+    def test_mask_user_agent_removed(self):
+        """Неиспользуемая подмена User-Agent удалена в Фазе 2."""
+        self.assertFalse(hasattr(self.proxy, "_mask_user_agent"))
 
     def test_ncsi_dns_fallback(self):
         # dns.msftncsi.com должен моментально возвращать 131.107.255.255

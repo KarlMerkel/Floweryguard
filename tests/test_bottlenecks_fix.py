@@ -70,12 +70,12 @@ class TestBottlenecksFix(unittest.TestCase):
         """get_fallback_strategy строго соблюдает фильтр self._allowed_strategies."""
         selector = ThompsonStrategySelector(scores_file=None)
         # Отключаем TCP Split (оставляем только TLS record frag и direct)
-        selector.configure_allowed(tcp_split=False, tls_record_frag=True, oob_data=False)
+        selector.configure_allowed(tcp_split=False, tls_record_frag=True)
 
         host = "discord.com"
         fb = selector.get_fallback_strategy(host, failed_strategy="direct", is_discord=True)
         # Так как tcp_split выключен, fallback не имеет права выбрать tcp-split
-        self.assertIn(fb, ["tls_record_frag", "combo_tlsrec_tcpsplit", "direct"])
+        self.assertIn(fb, ["tls_record_frag", "multi_tls_record_frag", "combo_tlsrec_tcpsplit", "direct"])
 
     def test_probe_timeout_safety_margin(self):
         """Адаптивный таймаут probe_timeout для защиты от ложных Silent Drop."""

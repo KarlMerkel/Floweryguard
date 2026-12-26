@@ -51,13 +51,12 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
             self.assertIn(ip, GOOGLE_EDGE_ANYCAST_IPS)
             self.assertIn(ip, release_proxy.GOOGLE_EDGE_ANYCAST_IPS)
 
-    def test_youtube_thumbnail_prioritizes_anycast_at_head_over_blocked_dns_ip(self):
-        """Для хостов обложек (i.ytimg.com, yt3.ggpht.com) Anycast IP ставятся в начало candidate_ips,
-        предотвращая зависание на мертвом провайдерском IP (например 108.177.14.119, 74.125.131.198).
+    def test_youtube_thumbnail_keeps_dns_before_anycast_fallback(self):
+        """Для хостов обложек (i.ytimg.com, yt3.ggpht.com) DNS-адреса идут первыми,
+        а YOUTUBE_WEB_ANYCAST_IPS добавляются резервом после них (AGENTS.md).
         """
-        dead_dns_ip = "108.177.14.119"
-        # Эмулируем, что системный DNS вернул заблокированный TSPU IP 108.177.14.119
-        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dead_dns_ip, 443))]
+        dns_ip = "108.177.14.119"
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_ip, 443))]
 
         with patch("socket.getaddrinfo", return_value=fake_addrinfo), \
              patch("socket.socket") as mock_sock_cls, \
@@ -71,15 +70,18 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
             with patch("flowguard.proxy.resolve_fallback_dns", return_value=None):
                 sock = self.proxy._connect_target("i.ytimg.com", 443)
                 self.assertIsNotNone(sock)
-                # Первый IP, к которому подключился сокет, должен быть из Anycast пула, а НЕ dead_dns_ip!
                 target_ip = mock_s.connect_ex.call_args[0][0][0]
-                self.assertIn(target_ip, YOUTUBE_WEB_ANYCAST_IPS)
-                self.assertEqual(target_ip, YOUTUBE_WEB_ANYCAST_IPS[0])
+                self.assertEqual(target_ip, dns_ip)
+                # При исключении DNS-IP резервный YOUTUBE_WEB_ANYCAST_IPS всё ещё доступен
+                sock2 = self.proxy._connect_target("i.ytimg.com", 443, exclude_ip={dns_ip})
+                self.assertIsNotNone(sock2)
+                fallback_ip = mock_s.connect_ex.call_args[0][0][0]
+                self.assertIn(fallback_ip, YOUTUBE_WEB_ANYCAST_IPS)
 
-    def test_youtube_avatar_host_prioritizes_anycast(self):
-        """Для хоста yt3.ggpht.com Anycast IP также приоритизируются в начале списка кандидатов."""
-        dead_dns_ip = "74.125.131.198"
-        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dead_dns_ip, 443))]
+    def test_youtube_avatar_host_keeps_dns_before_anycast_fallback(self):
+        """Для хоста yt3.ggpht.com DNS идёт первым, а Anycast остаётся резервом."""
+        dns_ip = "74.125.131.198"
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_ip, 443))]
 
         with patch("socket.getaddrinfo", return_value=fake_addrinfo), \
              patch("socket.socket") as mock_sock_cls, \
@@ -94,7 +96,7 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
                 sock = self.proxy._connect_target("yt3.ggpht.com", 443)
                 self.assertIsNotNone(sock)
                 target_ip = mock_s.connect_ex.call_args[0][0][0]
-                self.assertIn(target_ip, YOUTUBE_WEB_ANYCAST_IPS)
+                self.assertEqual(target_ip, dns_ip)
 
     def test_youtube_web_includes_anycast_even_with_dns_results(self):
         """Для www.youtube.com Anycast IP всегда добавляются в кандидаты, даже если DNS вернул IP."""
@@ -288,10 +290,10 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
         self.assertEqual(classify_cdn_cluster("attachments.discord.net"), "discord")
         self.assertEqual(classify_cdn_cluster("media.discord.net"), "discord")
 
-    def test_youtube_googleusercontent_prioritizes_anycast(self):
-        """Для хостов аватарок Google/YouTube (lh3.googleusercontent.com) Anycast IP приоритизируются во главе."""
-        dead_dns_ip = "108.177.14.119"
-        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dead_dns_ip, 443))]
+    def test_youtube_googleusercontent_keeps_dns_before_anycast_fallback(self):
+        """Для хостов аватарок Google/YouTube (lh3.googleusercontent.com) DNS идёт первым, Anycast — резервом."""
+        dns_ip = "108.177.14.119"
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_ip, 443))]
 
         with patch("socket.getaddrinfo", return_value=fake_addrinfo), \
              patch("socket.socket") as mock_sock_cls, \
@@ -306,8 +308,7 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
                 sock = self.proxy._connect_target("lh3.googleusercontent.com", 443)
                 self.assertIsNotNone(sock)
                 target_ip = mock_s.connect_ex.call_args[0][0][0]
-                self.assertIn(target_ip, YOUTUBE_WEB_ANYCAST_IPS)
-                self.assertEqual(target_ip, YOUTUBE_WEB_ANYCAST_IPS[0])
+                self.assertEqual(target_ip, dns_ip)
 
     # =========================================================================
     # 4. Strict Codebase Parity (1:1 Bitwise Equality)
