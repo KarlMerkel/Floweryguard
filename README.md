@@ -1,137 +1,118 @@
-# Flowery (Glue) 1.3.2
+# Flowery (Glue) 1.4.0
 
-Flowery — приложение для Windows, которое помогает открывать сайты и сервисы, соединения с которыми ограничивает DPI или мобильный оператор. Оно запускает локальный HTTP/HTTPS-прокси и автоматически подбирает способы передачи для вашей сети.
+Flowery — инструмент для **Windows x64 и Linux x64**, который помогает открывать сайты и сервисы при ограничениях DPI или мобильного тетеринга. Объединяет пакетный движок **Zapret 2** (`winws2.exe` / `nfqws2` + Lua), локальный HTTP/HTTPS-прокси с DoH и встроенный **Telegram WebSocket-прокси**.
 
-**Последний выпуск: [Flowery 1.3.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.3.2)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
+**Последний выпуск: [Flowery 1.4.0](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.0)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
 
-## Что нового в 1.3.2
+## Что нового в 1.4.0
 
-Discord Hotfix: исправлен поиск резервного маршрута при одновременной загрузке API, обновлений и аватарок. Запросы ждут освобождения поиска в пределах общего таймаута, а продолжение TLS-подбора повторно проверяет резервы. Ручная настройка IP не требуется.
+- **Zapret 2 (`winws2.exe` + Lua):** переход с `winws.exe` (сохранён как резерв) на `winws2.exe v1.0.2` с оркестратором `flowery_circular:fails=2:retrans=2` и памятью подтверждённых стратегий по подсетям `/24` без сайт-исключений.
+- **Автоподбор `flowery-seeds.lua`:** при первом запуске Flowery автоматически экспортирует или быстро синтезирует сиды `/24` для `winws2` без ручных флагов (при желании отключается через `FLOWERY_NO_AUTO_SYNTH=1` или запускается вручную `--synthesize`).
+- **Discord Voice & L7-фильтры UDP:** перехват `discord_ip_discovery` и `stun` по сигнатуре на любом UDP-порту (`quic_initial_www_google_com.bin` + `stun.bin`, `repeats=6`, `--out-range=-n4`) без модификации DTLS/SRTP/AV1. Добавлена транспортная проверка `--test-voice` (включая детекцию CGNAT/ECMP).
+- **Встроенный Telegram WebSocket-прокси (аналог `Flowseal/tg-ws-proxy`):** локальный SOCKS5 (`127.0.0.1:1443`) → `wss://kws{dc}.web.telegram.org/apiws` на чистом stdlib с полной проверкой TLS и `Sec-WebSocket-Accept`. Подключение в один клик — пункт меню **`20. Подключить Telegram`**, пункт **«Подключить Telegram (TG WS)»** в трее или флаг `--open-tg-proxy`.
+- **Поддержка Linux x64:** системный бэкенд (`nfqws2` с `--qnum=200 --fwmark=0x40000000`, изолированные таблицы `nftables` / `iptables`, `sysctl` TTL с откатом, GNOME `gsettings`), скрипты `start.sh` / `stop.sh` и автоматическая CI-сборка `Flowery-v1.4.0-linux-x64.tar.gz`.
+- **Прокси и стабильность:** улучшена обработка фрагментированного/PQC `ClientHello`, детекция `16 КБ stall`, выбор маршрутов по наблюдениям; убран устаревший `badsum_injector.py` и двойной десинк в гибридном режиме.
 
-[Изменения и ограничения 1.3.2](packaging/RELEASE_NOTES.md). Пересмотр критериев полной загрузки и обучения запланирован на 1.4.0.
-
-Локальный комплект после сборки: `dist/Flowery-v1.3.2-portable/start.bat`.
+Подробные заметки и честные ограничения — в [RELEASE_NOTES.md](packaging/RELEASE_NOTES.md).
 
 ## Установка
 
-1. Скачайте архив **Windows x64** со страницы [выпуска 1.3.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.3.2).
-2. Распакуйте его в папку, доступную для записи.
-3. Запустите `start.bat` и разрешите запрос администратора, если Windows его покажет.
-4. Выберите нужные параметры в меню. Для обычного выхода используйте пункт `0` или `Ctrl+C`.
+### Windows x64
 
-Для запуска готового Windows-комплекта Python не нужен. При работе из исходников требуется Python 3.8 или новее; основной код использует стандартную библиотеку Python.
+1. Скачайте **`Flowery-v1.4.0-windows-x64.zip`** со страницы [выпуска 1.4.0](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.0).
+2. Распакуйте в отдельную папку, доступную для записи (папка `zapret_bin/` должна оставаться рядом с `Flowery.exe`).
+3. Запустите `start.bat` и подтвердите запрос прав администратора.
+4. Для штатного выхода используйте пункт `0` или `Ctrl+C` — приложение остановит `winws2.exe` и восстановит системные настройки.
 
-## Что нового в 1.3.0
+### Linux x64
 
-- Переработан адаптивный выбор маршрутов и стратегий обхода. Flowery учитывает результаты соединений в вашей сети и сохраняет оценки для последующего выбора.
-- Улучшены переключение между адресами и стратегиями при зависаниях и ошибках передачи.
-- Добавлены защищённый DNS внутри прокси, настройка DNS-сервера и управляемое использование пользовательского `hosts.txt`.
-- Добавлены быстрая и полная калибровка, расширена база целевых доменов.
-- Улучшены профили сети и сохранение ручных настроек.
-- Добавлены восстановление работы после сна, настройка MTU и выборочная блокировка QUIC.
-- Обновлены диагностика, меню, сборка Windows и проверка SHA-256.
+1. Скачайте **`Flowery-v1.4.0-linux-x64.tar.gz`** со страницы [выпуска 1.4.0](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.0).
+2. Распакуйте и запустите от имени root:
 
-Полный список изменений — в [описании выпуска 1.3.0](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.3.0).
+```bash
+tar -xzf Flowery-v1.4.0-linux-x64.tar.gz
+cd Flowery-v1.4.0-linux-x64
+sudo ./start.sh
+```
 
-## Адаптация к сети
+Для остановки нажмите `Ctrl+C`; аварийная очистка таблиц `nftables`/`iptables` и `nfqws2` — `sudo ./stop.sh`. Если рабочий стол не на GNOME, укажите прокси вручную: `HTTP_PROXY=http://127.0.0.1:8118 HTTPS_PROXY=http://127.0.0.1:8118`.
 
-При работе Flowery накапливает результаты соединений и использует их при следующих попытках. Чем больше наблюдений собрано в вашей сети, тем больше данных доступно для выбора маршрута и стратегии. После смены сети или на первом запуске подходящий маршрут может искаться дольше; например, Discord в одной из проверок восстановил загрузку примерно через 1–2 минуты.
-
-Обучение помогает адаптировать выбор, но не гарантирует доступность каждого сайта. Результаты зависят от оператора, сети и доступности серверов.
+Для запуска готовых комплектов Python не нужен. При запуске из исходников требуется **Python 3.8+** (строго стандартная библиотека, без `pip`-зависимостей).
 
 ## Как это работает
 
-- Локальный HTTP/HTTPS CONNECT-прокси доступен по адресу `127.0.0.1:8118`. Приложения используют его через системные настройки Windows или собственную настройку прокси.
-- Для TCP доступны разделение TLS ClientHello, фрагментация TLS-записей и обработка HTTP-заголовка Host. В автоматическом режиме Flowery может менять стратегию по результатам соединений.
-- Прокси поддерживает DoH и резервные DNS-резолверы.
-- Профили помогают выбрать настройки для мобильной раздачи, Wi-Fi и других сценариев.
-- Дополнительные функции Windows включают настройку TTL/MTU и выборочную блокировку QUIC.
-- Для Discord Voice предусмотрен отдельный UDP-помощник на базе компонентов WinDivert и `winws.exe` из `zapret_bin`. Он не нужен для работы основного TCP-прокси.
+- **Локальный HTTP/HTTPS CONNECT-прокси:** `127.0.0.1:8118` (системный прокси на Windows, `gsettings` или env на Linux) с DoH-роутером и адаптивным выбором маршрутов.
+- **Пакетный уровень (Zapret 2):** `winws2.exe` + WinDivert на Windows и `nfqws2` + `NFQUEUE` на Linux. TCP-порты `80, 443, 2053, 2083, 2087, 2096, 8443` + L7-фильтр `tls_anyport.txt`, UDP L7-фильтры `discord_ip_discovery` и `stun`.
+- **Telegram WebSocket-прокси:** локальный SOCKS5 `127.0.0.1:1443` (`tg://socks?server=127.0.0.1&port=1443`). При необходимости переопределение адресов DC задаётся в `config.ini` → `[tg_ws_proxy] dc_ip = 2:149.154.167.220,4:149.154.167.220`.
+- **Профили и настройки:** `config.ini` и `network_profiles.json` (`tethering`, `home_wifi`, `strict_whitelist`, `clean_gaming`). Ручные настройки имеют приоритет над профилем. Пользовательский `hosts.txt` действует только при `[targets] use_hosts_file = true`.
 
 ## Ограничения
 
 - Flowery не является VPN и не меняет внешний IP-адрес.
-- Через Flowery проходят приложения, использующие системный прокси, и приложения, в которых прокси настроен явно. Не каждое приложение учитывает системную настройку Windows.
-- Отказ сайта по региону, авторизации, антибот-проверке или HTTP 403 не обязательно связан с DPI и может не устраняться прокси.
-- HTTPS-трафик проксируется без расшифровки. Поэтому Flowery не может проверить, что приложение получило и обработало каждый байт ответа.
-- Настройка DNS, TTL, брандмауэра и WinDivert требует прав администратора. Эти функции меняют системные параметры Windows.
+- Если провайдер/CGNAT/ECMP выборочно дропает отдельные 5-tuple UDP-потоки (например, часть соединений Discord Voice/Go Live после рукопожатия), локальные фейки `winws2`/`nfqws2` не меняют выбор маршрута на узле провайдера.
+- Для Telegram `DC1`, `DC3`, `DC5` на резервном адресе `149.154.167.220` сертификат не совпадает по имени (проверка TLS не ослабляется); при необходимости адреса задаются явно в `[tg_ws_proxy] dc_ip`.
+- Отказы по региону, антибот-проверке, HTTP 403 или L3-блокировке оператора не всегда устраняются локальным прокси.
+- Настройка DNS, TTL, брандмауэра и WinDivert/`NFQUEUE` требует прав администратора (`root`).
 
-## Профили и настройки
+## Запуск из исходников и команды
 
-Настройки находятся в `config.ini`, профили — в `network_profiles.json`. В комплекте предусмотрены профили:
-
-| Профиль | Для чего |
-| --- | --- |
-| `tethering` | Раздача мобильного интернета |
-| `home_wifi` | Домашняя сеть и Wi-Fi |
-| `strict_whitelist` | Обход только для доменов из `whitelist.txt` |
-| `clean_gaming` | Игровой сценарий |
-
-Ручные настройки пользователя имеют приоритет над значениями профиля. Список доменов в `whitelist.txt` используется согласно настройке `only_target_domains`; сам по себе он не включает ограничение трафика только этим списком.
-
-## Запуск из исходников
-
-Чтобы получить исходники именно версии 1.3.2, клонируйте репозиторий и переключитесь на тег выпуска:
-
-```powershell
+```bash
 git clone https://github.com/KarlMerkel/Floweryguard.git
 cd Floweryguard
-git checkout v1.3.2
+git checkout v1.4.0
+python3 flowguard/main.py
 ```
 
-Откройте PowerShell в каталоге проекта:
+Основные флаги:
 
-```powershell
-python flowguard/main.py
+```bash
+python3 flowguard/main.py --help
+python3 flowguard/main.py --all --profile tethering
+python3 flowguard/main.py --status
+python3 flowguard/main.py --detect
+python3 flowguard/main.py --test
+python3 flowguard/main.py --test-voice
+python3 flowguard/main.py --test-tg-ws
+python3 flowguard/main.py --open-tg-proxy
+python3 flowguard/main.py --synthesize
+python3 flowguard/main.py --calibrate quick
+python3 flowguard/main.py --clean
 ```
-
-Основные команды:
-
-```powershell
-python flowguard/main.py --help
-python flowguard/main.py --all
-python flowguard/main.py --all --profile tethering
-python flowguard/main.py --status
-python flowguard/main.py --detect
-python flowguard/main.py --test
-python flowguard/main.py --calibrate quick
-python flowguard/main.py --calibrate full
-python flowguard/main.py --clean
-```
-
-`--test` проверяет доступность сайтов через прокси и использует внешнюю сеть. `--clean` сбрасывает сетевые настройки Flowery; используйте его осознанно.
 
 ## Сборка и тесты
 
-Для запуска из исходников и автономных тестов внешние Python-пакеты не нужны. Для сборки EXE потребуется PyInstaller:
-
 ```powershell
+# Автономные тесты (внешние пакеты не нужны)
+python tests/run.py
+
+# Сборка портативного Windows EXE
 python -m pip install PyInstaller==6.22.3
 python build_local.py
+
+# Подготовка и проверка ZIP-архивов
+python prepare_release.py --exe dist/Flowery-v1.4.0-portable/Flowery.exe
 ```
 
-Запуск автономного набора:
-
-```powershell
-python tests/run.py
-```
-
-Сборка и автономные тесты не проверяют доступность сайтов у конкретного оператора. Сетевая проверка зависит от текущего подключения.
+Сборка Linux x64 выполняется автоматически через [.github/workflows/build-linux.yml](.github/workflows/build-linux.yml) на `ubuntu-latest`.
 
 ## Проверка загрузки
 
-Выпуски содержат SHA-256 для файлов. В PowerShell проверьте скачанный файл так:
+Сверяйте SHA-256 архивов с `SHA256SUMS.txt` и `Flowery-v1.4.0-linux-x64.tar.gz.sha256` на странице выпуска:
 
 ```powershell
-Get-FileHash .\Flowery.exe -Algorithm SHA256
+Get-FileHash .\Flowery-v1.4.0-windows-x64.zip -Algorithm SHA256
 ```
 
-Сверьте полученное значение с файлом контрольных сумм в соответствующем выпуске. Загружайте программу только из [официального репозитория](https://github.com/KarlMerkel/Floweryguard).
+```bash
+sha256sum -c Flowery-v1.4.0-linux-x64.tar.gz.sha256
+```
+
+Загружайте программу только из [официального репозитория](https://github.com/KarlMerkel/Floweryguard).
 
 ## Сообщить о проблеме
 
-Если сайт, Discord или видео не загружается, создайте [отчёт о сбое](https://github.com/KarlMerkel/Floweryguard/issues/new?template=connection-problem.md). Укажите версию, оператора, профиль и точное время ошибки. Для сравнения первой и повторной загрузки, смены сети и выхода из сна есть [короткая инструкция](docs/user-validation.md).
+Если сайт, Discord или Telegram не работает, создайте [отчёт о сбое](https://github.com/KarlMerkel/Floweryguard/issues/new?template=connection-problem.md), указав версию, ОС, оператора, профиль и время ошибки.
 
 ## Лицензия
 
-Код Flowery распространяется по лицензии [MIT](LICENSE). Для внешних компонентов могут действовать лицензии их правообладателей.
+Код Flowery распространяется по лицензии [MIT](LICENSE). Сведения о сторонних компонентах (`zapret2`/`winws2`/`nfqws2`, `WinDivert`, `Cygwin`, `Python`, `PyInstaller`) и тексты лицензий находятся в [packaging/THIRD_PARTY.md](packaging/THIRD_PARTY.md) и `packaging/licenses/`.
