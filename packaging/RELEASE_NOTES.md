@@ -31,11 +31,22 @@
 - В двоичный комплект `prepare_release.py` теперь включается папка `zapret_bin/` целиком (раньше она отсутствовала в `collect_portable`).
 - Актуализированы лицензии (`licenses/zapret2.txt`, `THIRD_PARTY.md`).
 
+### 6. Поддержка Linux (`nfqws2` + `nftables`/`iptables` + `sysctl`)
+- Добавлен системный модуль `flowguard/linux_backend.py` (изолированные таблицы `inet flowery_nfq` и `inet flowery_quic`, метка `--fwmark=0x40000000`, очередь `--qnum=200`, `sysctl` TTL с бэкапом и откатом, GNOME `gsettings` при наличии).
+- `packet_engine.py` автоматически выбирает `nfqws2` на Linux и `winws2.exe` на Windows.
+- Добавлены `start.sh`, `stop.sh` и CI-workflow `.github/workflows/build-linux.yml` (собирает `Flowery-v1.4.0-linux-x64.tar.gz` с официальным `nfqws2` из `bol-van/zapret2 v1.0.2`, проверенным по SHA-256).
+
 ## Установка и обновление
 
+**Windows x64:**
 1. Скачайте `Flowery-v1.4.0-windows-x64.zip` и распакуйте в отдельную папку.
 2. Закройте прежний Flowery через `0` или `Ctrl+C` (при наличии остаточного `winws2.exe` завершите его).
 3. Запустите `start.bat` от имени Администратора.
+
+**Linux x64:**
+1. Скачайте `Flowery-v1.4.0-linux-x64.tar.gz` и распакуйте (`tar -xzf Flowery-v1.4.0-linux-x64.tar.gz`).
+2. Запустите `sudo ./start.sh` (остановка: `Ctrl+C`, аварийная очистка правил: `sudo ./stop.sh`).
+3. Для системного HTTP/HTTPS прокси при необходимости задайте `HTTP_PROXY=http://127.0.0.1:8118` и `HTTPS_PROXY=http://127.0.0.1:8118` (на GNOME настраивается через `gsettings`).
 
 Исходники: `Flowery-v1.4.0-source.zip`. Контрольные суммы: `SHA256SUMS.txt`.
 

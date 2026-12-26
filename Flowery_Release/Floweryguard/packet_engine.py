@@ -327,7 +327,9 @@ class PacketEngine:
         self.bin_dir = bin_dir or candidate
         self.winws_path = os.path.join(self.bin_dir, "winws.exe")
         self.winws2_path = os.path.join(self.bin_dir, "winws2.exe")
+        self.nfqws2_path = os.path.join(self.bin_dir, "nfqws2")
         self.lua_dir = os.path.join(self.bin_dir, "lua")
+        self._linux_fw_tool: Optional[str] = None
         self.filter_dir = os.path.join(self.bin_dir, "windivert.filter")
         discord_fake = os.path.join(self.bin_dir, "ACTIVE_DISCORD_UDP.bin")
         if not os.path.exists(discord_fake):
@@ -362,15 +364,29 @@ class PacketEngine:
 
     @property
     def is_v2(self) -> bool:
-        """True, если в bin_dir доступен полный комплект Zapret 2 (winws2.exe + lua)."""
-        return (
-            os.path.exists(self.winws2_path)
-            and os.path.exists(os.path.join(self.lua_dir, "zapret-lib.lua"))
+        """True, если доступен комплект Zapret 2 (winws2.exe на Windows или nfqws2 на Linux + lua)."""
+        has_lua = (
+            os.path.exists(os.path.join(self.lua_dir, "zapret-lib.lua"))
             and os.path.exists(os.path.join(self.lua_dir, "zapret-antidpi.lua"))
             and os.path.exists(os.path.join(self.lua_dir, "zapret-auto.lua"))
         )
+        if not has_lua:
+            return False
+        if sys.platform == "win32":
+            return os.path.exists(self.winws2_path)
+        try:
+            from flowguard.linux_backend import find_nfqws2_binary
+            found = find_nfqws2_binary(self.bin_dir)
+            if found:
+                self.nfqws2_path = found
+                return True
+        except Exception:
+            pass
+        return os.path.isfile(self.nfqws2_path)
 
     def is_available(self) -> bool:
+        if sys.platform != "win32":
+            return self.is_v2
         has_bin = self.is_v2 or os.path.exists(self.winws_path)
         return has_bin and (
             os.path.exists(self.fake_discord)
@@ -753,12 +769,33 @@ class PacketEngine:
         return args
 
     def build_args(self, **kwargs) -> List[str]:
+        if sys.platform != "win32":
+            from flowguard.linux_backend import build_nfqws2_args
+            tcp_allowed = str(getattr(self, "mode", "proxy")).lower() in ("packet", "hybrid")
+            enable_tcp = bool((kwargs.get("tcp_desync") if kwargs.get("tcp_desync") is not None else self.tcp_desync) and tcp_allowed)
+            user_seeds = os.path.join(get_app_base_dir(), "flowery-seeds.lua")
+            bundled_seeds = os.path.join(self.lua_dir, "flowery-seeds.lua")
+            seeds = user_seeds if os.path.exists(user_seeds) else (bundled_seeds if os.path.exists(bundled_seeds) else None)
+            return build_nfqws2_args(
+                nfqws2_path=self.nfqws2_path,
+                bin_dir=self.bin_dir,
+                lua_dir=self.lua_dir,
+                enable_tcp=enable_tcp,
+                tcp_fooling=str(kwargs.get("tcp_fooling") or self.tcp_fooling or self.fooling or "md5sig"),
+                tcp_autottl=bool(self.tcp_autottl if self.tcp_autottl is not None else self.autottl),
+                autottl_delta=int(self.autottl_delta or 2),
+                split_seqovl=int(self.split_seqovl or 0),
+                repeats=int(self.repeats or 6),
+                seeds_lua_path=seeds,
+            )
         if self.is_v2:
             return self.build_winws2_args(**kwargs)
         return self.build_winws_args(**kwargs)
 
     def start(self) -> bool:
-        """Запускает winws2 (или резервный winws) и сбрасывает кэш TCP-детекции."""
+        """Запускает winws2 (Windows) или nfqws2 + nftables/iptables (Linux)."""
+        if sys.platform != "win32":
+            return self._start_linux()
         cleanup_orphaned_winws()
 
         if is_system_winws_running():
@@ -871,6 +908,59 @@ class PacketEngine:
             logger.error("Ошибка запуска winws: %s", e)
             return False
 
+    def _start_linux(self) -> bool:
+        """Запускает nfqws2 и ставит изолированные правила nftables/iptables на Linux."""
+        if not self.is_available():
+            print("\033[90m[-] nfqws2/Lua не найдены в zapret_bin — работа в режиме прокси без пакетного десинка\033[0m")
+            return False
+        if not is_admin():
+            print("\033[93m[!] Требуются права root (sudo) для запуска nfqws2 и настройки nftables/iptables\033[0m")
+            return False
+        try:
+            from flowguard.linux_backend import install_nfqws2_rules, remove_nfqws2_rules
+            tcp_allowed = str(getattr(self, "mode", "proxy")).lower() in ("packet", "hybrid")
+            enable_tcp = bool(self.tcp_desync and tcp_allowed)
+            fw_tool = install_nfqws2_rules(enable_tcp=enable_tcp)
+            if not fw_tool:
+                logger.warning("[PacketEngine] Не удалось установить правила nftables/iptables для nfqws2")
+                return False
+            args = self.build_args()
+            stderr_handle = open(STDERR_LOG_FILE, "w+b")
+            self.process = subprocess.Popen(
+                args,
+                cwd=self.bin_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_handle,
+            )
+            time.sleep(0.4)
+            if self.process.poll() is not None:
+                rc = self.process.poll()
+                stderr_handle.flush()
+                stderr_handle.seek(0)
+                self._last_stderr = stderr_handle.read()[-2048:].decode("utf-8", errors="replace").strip()
+                stderr_handle.close()
+                self.process = None
+                remove_nfqws2_rules(fw_tool)
+                logger.error("[PacketEngine] nfqws2 завершился (код=%s): %s", rc, self._last_stderr)
+                return False
+            self._linux_fw_tool = fw_tool
+            self.managed_by_us = True
+            self._stderr_handle = stderr_handle
+            self._last_args = list(args)
+            try:
+                with open(PID_FILE, "w", encoding="utf-8") as f:
+                    f.write(str(self.process.pid))
+            except OSError:
+                pass
+            invalidate_tcp_status_cache()
+            print(f"\033[92m[+] nfqws2 (Zapret 2) запущен в фоне ({fw_tool})\033[0m")
+            logger.info("[PacketEngine] nfqws2 запущен (%s): %s", fw_tool, " ".join(args))
+            return True
+        except Exception as exc:
+            self._last_stderr = str(exc)
+            logger.error("[PacketEngine] Ошибка запуска nfqws2: %s", exc)
+            return False
+
     def stop(self, force: bool = False) -> None:
         """Останавливает процесс winws/winws2, если он управлялся Flowery (или при force=True)."""
         if self.process and self.managed_by_us:
@@ -905,6 +995,16 @@ class PacketEngine:
             return
 
         invalidate_tcp_status_cache()
+
+        if sys.platform != "win32":
+            if self._linux_fw_tool:
+                try:
+                    from flowguard.linux_backend import remove_nfqws2_rules
+                    remove_nfqws2_rules(self._linux_fw_tool)
+                except Exception as le:
+                    logger.debug("remove_nfqws2_rules failed: %s", le)
+                self._linux_fw_tool = None
+            return
 
         if sys.platform == "win32" and is_admin() and not is_system_winws_running():
             for svc in ["WinDivert", "WinDivert14"]:

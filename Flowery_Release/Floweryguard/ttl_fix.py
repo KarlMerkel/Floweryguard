@@ -9,7 +9,10 @@ import uuid
 import tempfile
 import ctypes
 import subprocess  # noqa: F401 — точка подмены в тестах
-import winreg
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
 from typing import Optional, Tuple, List, Dict
 
 try:
@@ -66,7 +69,10 @@ def _save_net_state_section(path: str, section: str, payload: Optional[Dict]) ->
 
 
 def is_admin() -> bool:
-    """Проверяет, запущен ли скрипт с правами администратора."""
+    """Проверяет, запущен ли скрипт с правами администратора / root."""
+    if sys.platform != "win32":
+        geteuid = getattr(os, "geteuid", None)
+        return bool(geteuid is not None and geteuid() == 0)
     try:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
     except Exception as e:
@@ -153,7 +159,14 @@ class TTLManager:
         self._applied = False
 
     def get_current_ttl(self) -> Tuple[Optional[int], Optional[int]]:
-        """Возвращает текущие значения DefaultTTL для IPv4 и IPv6 из реестра."""
+        """Возвращает текущие значения DefaultTTL для IPv4 и IPv6."""
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import get_linux_ttl
+                return get_linux_ttl()
+            except Exception as e:
+                logger.debug(f"Ошибка чтения Linux TTL: {e}")
+                return None, None
         ttl_v4 = None
         ttl_v6 = None
 
@@ -183,6 +196,17 @@ class TTLManager:
             logger.warning("apply_ttl: требуются права Администратора")
             print("[!] Требуются права Администратора для установки TTL!")
             return False
+
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import apply_linux_ttl
+                if apply_linux_ttl(self.target_ttl, backup_path=self.state_file):
+                    self._applied = True
+                    return True
+                return False
+            except Exception as e:
+                logger.error(f"Ошибка установки Linux TTL: {e}")
+                return False
 
         try:
             if not self._applied:
@@ -221,6 +245,17 @@ class TTLManager:
         if (not self._applied and not force) or not is_admin():
             logger.debug("restore_ttl: пропуск (не было применено или нет прав админа)")
             return False
+
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import restore_linux_ttl
+                ok = restore_linux_ttl(backup_path=self.state_file)
+                if ok:
+                    self._applied = False
+                return ok
+            except Exception as e:
+                logger.error(f"Ошибка восстановления Linux TTL: {e}")
+                return False
 
         timestamps_applied = bool(self.enable_timestamps and self._applied)
         if not self._applied and force:

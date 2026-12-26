@@ -165,6 +165,12 @@ class QUICBlocker:
 
     def is_rule_present(self) -> bool:
         """Проверяет наличие хотя бы одного правила блокировки QUIC в брандмауэре."""
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import is_linux_quic_blocked
+                return is_linux_quic_blocked()
+            except Exception:
+                return False
         try:
             creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             # Проверяем старое глобальное правило и браузерные правила
@@ -200,10 +206,21 @@ class QUICBlocker:
             return False
 
     def block_quic(self) -> bool:
-        """Добавляет правила блокировки исходящего UDP 443 ТОЧЕЧНО для браузеров."""
+        """Добавляет правила блокировки исходящего UDP 443 (Windows Firewall / Linux nftables)."""
         if not is_admin():
             logger.warning("block_quic: требуются права Администратора")
             return False
+
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import install_linux_quic_block
+                ok = install_linux_quic_block()
+                if ok:
+                    self._blocked = True
+                return ok
+            except Exception as e:
+                logger.error(f"Ошибка Linux QUIC block: {e}")
+                return False
 
         try:
             # Сначала очищаем любые старые/глобальные правила
@@ -256,10 +273,21 @@ class QUICBlocker:
             return False
 
     def unblock_quic(self) -> bool:
-        """Удаляет все правила блокировки QUIC из Windows Firewall."""
+        """Удаляет все правила блокировки QUIC."""
         if not is_admin():
             logger.debug("unblock_quic: пропуск (нет прав администратора)")
             return False
+
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import remove_linux_quic_block
+                ok = remove_linux_quic_block()
+                if ok:
+                    self._blocked = False
+                return ok
+            except Exception as e:
+                logger.error(f"Ошибка удаления Linux QUIC block: {e}")
+                return False
 
         try:
             creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0

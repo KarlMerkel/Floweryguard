@@ -3,7 +3,11 @@
 без необходимости ручной настройки.
 """
 
-import winreg
+import sys
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
 import ctypes
 from typing import Optional, Tuple
 

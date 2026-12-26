@@ -1,0 +1,104 @@
+name: Build Linux Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libnetfilter-queue-dev libcap-dev zlib1g-dev libluajit-5.1-dev libmnl-dev
+          python -m pip install --upgrade pip pyinstaller
+
+      - name: Fetch official zapret2 v1.0.2 nfqws2 (verified SHA-256)
+        run: |
+          set -euo pipefail
+          URL="https://github.com/bol-van/zapret2/releases/download/v1.0.2/zapret2-v1.0.2.tar.gz"
+          EXPECTED="9efb3ed905dc7ce57a53f41e3a07e05b1f0433fc76792bf629a82dc70e688f37"
+          curl -fSL "$URL" -o /tmp/zapret2.tar.gz
+          echo "${EXPECTED}  /tmp/zapret2.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/zapret2
+          tar -xzf /tmp/zapret2.tar.gz -C /tmp/zapret2 --strip-components=1
+          if [ -f /tmp/zapret2/binaries/linux-x86_64/nfqws2 ]; then
+            cp /tmp/zapret2/binaries/linux-x86_64/nfqws2 zapret_bin/nfqws2
+          else
+            (cd /tmp/zapret2 && make)
+            cp /tmp/zapret2/nfqws2/nfqws2 zapret_bin/nfqws2
+          fi
+          chmod +x zapret_bin/nfqws2
+          zapret_bin/nfqws2 --version || true
+
+      - name: Run unit tests on Linux
+        run: |
+          python -m compileall -q flowguard tests
+          python -m unittest tests.test_linux_backend tests.test_tg_ws_proxy tests.test_voice_probe tests.test_auto_seeds tests.test_route_policy_contract tests.test_explicit_routing_options -v
+
+      - name: Build Flowery Linux binary and archive
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c 'import flowguard; print(flowguard.__version__)')"
+          PKG="Flowery-v${VERSION}-linux-x64"
+          pyinstaller --noconfirm --clean --onefile --name Flowery \
+            --paths . \
+            --hidden-import flowguard \
+            --hidden-import flowguard.linux_backend \
+            --hidden-import flowguard.tg_ws_proxy \
+            --hidden-import flowguard.voice_probe \
+            --hidden-import flowguard.proxy_server \
+            --hidden-import flowguard.packet_engine \
+            --hidden-import flowguard.dns_router \
+            --hidden-import flowguard.strategy_synthesizer \
+            --add-data "whitelist.txt:." \
+            --add-data "packaging/config.ini:." \
+            --add-data "packaging/network_profiles.json:." \
+            --add-data "packaging/hosts.txt:." \
+            flowguard/main.py
+          mkdir -p "dist/${PKG}/zapret_bin"
+          cp dist/Flowery "dist/${PKG}/Flowery"
+          chmod +x "dist/${PKG}/Flowery"
+          cp start.sh stop.sh whitelist.txt LICENSE "dist/${PKG}/"
+          chmod +x "dist/${PKG}/start.sh" "dist/${PKG}/stop.sh"
+          cp packaging/config.ini packaging/network_profiles.json packaging/hosts.txt packaging/RELEASE_NOTES.md packaging/THIRD_PARTY.md "dist/${PKG}/"
+          cp packaging/PORTABLE_README.md "dist/${PKG}/README.md"
+          cp -r packaging/licenses "dist/${PKG}/licenses"
+          cp zapret_bin/nfqws2 "dist/${PKG}/zapret_bin/nfqws2"
+          chmod +x "dist/${PKG}/zapret_bin/nfqws2"
+          cp -r zapret_bin/lua "dist/${PKG}/zapret_bin/lua"
+          cp zapret_bin/*.bin "dist/${PKG}/zapret_bin/"
+          "dist/${PKG}/Flowery" --help >/dev/null
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          echo "ARCHIVE=dist/${PKG}.tar.gz" >> "$GITHUB_ENV"
+          echo "ARCHIVE_SHA=dist/${PKG}.tar.gz.sha256" >> "$GITHUB_ENV"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowery-linux-x64
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE_SHA }}
+
+      - name: Attach Linux archive to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" "${ARCHIVE}" "${ARCHIVE_SHA}" --clobber

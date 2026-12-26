@@ -3,7 +3,11 @@
 без необходимости ручной настройки.
 """
 
-import winreg
+import sys
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
 import ctypes
 from typing import Optional, Tuple
 
@@ -18,6 +22,8 @@ INTERNET_OPTION_REFRESH = 37
 
 def refresh_system_proxy_settings() -> None:
     """Уведомляет подсистему WinINet о смене настроек прокси."""
+    if sys.platform != "win32":
+        return
     try:
         wininet = ctypes.windll.wininet
         wininet.InternetSetOptionW(0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
@@ -119,7 +125,14 @@ class SystemProxyManager:
         self._is_active = False
 
     def get_current_settings(self) -> Tuple[int, str, str]:
-        """Считывает текущие настройки прокси из реестра."""
+        """Считывает текущие настройки прокси."""
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import get_linux_desktop_proxy
+                en, srv, ovr = get_linux_desktop_proxy()
+                return (1 if en else 0), srv, ovr
+            except Exception:
+                return 0, "", ""
         enable = 0
         server = ""
         override = ""
@@ -188,6 +201,17 @@ class SystemProxyManager:
 
     def enable(self) -> bool:
         """Включает системный прокси и перенаправляет трафик."""
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import set_linux_desktop_proxy
+                host, port_s = self.proxy_address.rsplit(":", 1)
+                if set_linux_desktop_proxy(host.strip("[]"), int(port_s)):
+                    self._is_active = True
+                    return True
+            except Exception as e:
+                logger.debug("Linux desktop proxy enable failed: %s", e)
+            logger.info("Linux: задайте HTTP_PROXY/HTTPS_PROXY=http://%s", self.proxy_address)
+            return False
         try:
             cur_enable, cur_server, cur_override = self.get_current_settings()
 
@@ -230,6 +254,14 @@ class SystemProxyManager:
         """Отключает системный прокси и возвращает оригинальные настройки."""
         if not self._is_active and not force:
             return False
+        if sys.platform != "win32":
+            try:
+                from flowguard.linux_backend import clear_linux_desktop_proxy
+                clear_linux_desktop_proxy()
+            except Exception as e:
+                logger.debug("Linux desktop proxy disable failed: %s", e)
+            self._is_active = False
+            return True
 
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -266,7 +298,9 @@ class SystemProxyManager:
             return False
 
     def force_cleanup(self) -> bool:
-        """Принудительно сбрасывает настройки прокси Windows до состояния по умолчанию."""
+        """Принудительно сбрасывает настройки прокси до состояния по умолчанию."""
+        if sys.platform != "win32":
+            return self.disable(force=True)
         try:
             access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, access) as key:

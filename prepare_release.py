@@ -65,7 +65,8 @@ def collect_source(root):
                     raise ValueError('Символическая ссылка в исходниках: ' + str(path))
                 files[path.relative_to(root).as_posix()] = path.read_bytes()
     for name in ('README.md', 'LICENSE', 'Flowery.spec', 'build_local.py', 'prepare_release.py',
-                 'icon.ico', 'icon.png', 'start.bat', 'menu.bat', 'test.bat', 'stop.bat', 'whitelist.txt'):
+                 'icon.ico', 'icon.png', 'start.bat', 'menu.bat', 'test.bat', 'stop.bat',
+                 'start.sh', 'stop.sh', 'whitelist.txt'):
         files[name] = (root / name).read_bytes()
     for name in ('config.ini', 'network_profiles.json', 'hosts.txt'):
         files[name] = (root / 'packaging' / name).read_bytes()
