@@ -1,5 +1,6 @@
 """Тесты автономного zero-config модуля AutoGuardian и новых слотов winws2."""
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -238,8 +239,8 @@ class TestAutoGuardian(unittest.TestCase):
     def test_winws2_dry_run_accepts_default_strategy_lua(self):
         import subprocess
         pe = PacketEngine(mode="hybrid", tcp_desync=True, tcp_fooling="md5sig", tcp_autottl=True)
-        if not os.path.isfile(pe.winws2_path):
-            self.skipTest("winws2.exe недоступен")
+        if sys.platform != "win32" or not os.path.isfile(pe.winws2_path):
+            self.skipTest("winws2.exe недоступен на этой ОС")
         with open(self.seeds_path, "w", encoding="utf-8") as f:
             f.write("FLOWERY_DEFAULT_STRATEGY = 2\nFLOWERY_SUBNET_SEEDS = {\n\t[\"198.51.100.0/24\"] = 2,\n}\n")
         args = [
