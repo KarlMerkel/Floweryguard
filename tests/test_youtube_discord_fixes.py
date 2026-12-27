@@ -822,13 +822,14 @@ class TestYouTubeDiscordFixes(unittest.TestCase):
             return True
         self.proxy._safe_execute_strategy = MagicMock(side_effect=fake_exec)
 
-        res_sock, res_strat, _, _ = self.proxy._handshake_with_fast_fallback(
-            client_sock=MagicMock(),
-            target_sock=current_sock,
-            target_host="googlevideo.com",
-            target_port=443,
-            first_packet=ch
-        )
+        with patch("flowguard.proxy.is_winws_tcp_filtering_active", return_value=False):
+            res_sock, res_strat, _, _ = self.proxy._handshake_with_fast_fallback(
+                client_sock=MagicMock(),
+                target_sock=current_sock,
+                target_host="googlevideo.com",
+                target_port=443,
+                first_packet=ch
+            )
         self.assertEqual(res_strat, "tls_record_frag")
         self.assertEqual(executed_strategies, ["tls_record_frag"])
 

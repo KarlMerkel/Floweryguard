@@ -44,8 +44,9 @@ class PowerWatchdog:
         self._recovery_lock = threading.Lock()
         self._operation_lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._recovery_in_progress = False
         self._last_recovery_time = 0.0
-        self._recovery_cooldown = 3.0  # Защита от дребезга при множественных событиях
+        self._recovery_cooldown = 8.0  # Защита от дребезга при множественных событиях
 
         # Метрики мониторинга
         self._start_time = time.time()
@@ -112,14 +113,15 @@ class PowerWatchdog:
             return False
         now = time.time()
         with self._recovery_lock:
-            if now - self._last_recovery_time < self._recovery_cooldown:
-                # Слишком частые вызовы (например, пришло и событие окна, и сработал time jump)
+            if self._recovery_in_progress or (now - self._last_recovery_time < self._recovery_cooldown):
+                # Восстановление уже выполняется или сработал cooldown (событие окна + time jump)
                 return False
+            self._recovery_in_progress = True
             self._last_recovery_time = now
             self.recoveries_count += 1
 
         logger.warning(f"[PowerWatchdog] Запуск самовосстановления системы после гибернации/сна (Причина: {reason})...")
-        
+
         # Запускаем в отдельном потоке, чтобы не блокировать цикл событий
         t = threading.Thread(
             target=self._execute_recovery_sequence,
@@ -127,15 +129,25 @@ class PowerWatchdog:
             daemon=True,
             name="FloweryRecoveryThread"
         )
-        t.start()
+        try:
+            t.start()
+        except Exception:
+            with self._recovery_lock:
+                self._recovery_in_progress = False
+            raise
         return True
 
     def _execute_recovery_sequence(self, reason: str) -> None:
         """Последовательность гарантированного оживления всех компонентов."""
-        with self._operation_lock:
-            if self._stop_event.is_set():
-                return
-            self._recover(reason)
+        try:
+            with self._operation_lock:
+                if self._stop_event.is_set():
+                    return
+                self._recover(reason)
+        finally:
+            with self._recovery_lock:
+                self._last_recovery_time = time.time()
+                self._recovery_in_progress = False
 
     def _recover(self, reason: str) -> None:
         try:

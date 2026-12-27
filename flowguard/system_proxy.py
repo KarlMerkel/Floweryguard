@@ -87,6 +87,7 @@ def build_proxy_override(proxy_discord: bool = True, proxy_youtube: bool = True)
         "*.battleye.com", "battleye.com",
         "*.easyanticheat.net", "easyanticheat.net",
         "*.epicgames.com", "epicgames.com",
+        "*.epicgames.dev", "epicgames.dev",
         "*.ea.com", "ea.com",
         "*.ubisoft.com", "ubisoft.com",
         "*.riotgames.com", "riotgames.com",

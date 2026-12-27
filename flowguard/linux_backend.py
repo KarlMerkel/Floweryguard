@@ -331,6 +331,9 @@ def build_nfqws2_args(
     split_seqovl: int = 16,
     repeats: int = 6,
     seeds_lua_path: Optional[str] = None,
+    hostlist_file: Optional[str] = None,
+    auto_hostlist_file: Optional[str] = None,
+    hostlist_exclude_file: Optional[str] = None,
 ) -> List[str]:
     """Формирует аргументы запуска nfqws2 (Zapret 2 для Linux)."""
     args: List[str] = [
@@ -394,12 +397,26 @@ def build_nfqws2_args(
         split_opts.append("strategy=4")
         host_opts = ["midhost=midsld", f"repeats={host_rep}"] + fool + ["strategy=5"]
         http_host_opts = ["midhost=midsld", f"repeats={host_rep}"] + fool + ["strategy=1"]
-        args.extend([
+        tcp_profile_args: List[str] = [
             "--new",
             f"--filter-tcp={TCP_DESYNC_PORTS}",
+        ]
+        # Ограничение области действия TCP-профиля (в zapret2 --hostlist и --hostlist-auto объединяются по OR).
+        if hostlist_file and os.path.isfile(hostlist_file) and os.path.getsize(hostlist_file) > 0:
+            tcp_profile_args.append(f"--hostlist={hostlist_file}")
+        if auto_hostlist_file:
+            tcp_profile_args.extend([
+                f"--hostlist-auto={auto_hostlist_file}",
+                "--hostlist-auto-fail-threshold=2",
+                "--hostlist-auto-fail-time=60",
+                "--hostlist-auto-retrans-threshold=2",
+            ])
+        if hostlist_exclude_file and os.path.isfile(hostlist_exclude_file):
+            tcp_profile_args.append(f"--hostlist-exclude={hostlist_exclude_file}")
+        tcp_profile_args.extend([
             "--out-range=-s34228",
-            "--in-range=-s4096",
-            f"--lua-desync={orch}:fails=2:retrans=2",
+            "--in-range=-s16384",
+            f"--lua-desync={orch}:fails=2:retrans=2:inseq=16384",
             "--payload=tls_client_hello",
             f"--lua-desync=fake:{':'.join(fake_opts)}",
             "--lua-desync=multidisorder:pos=1,midsld:strategy=1",
@@ -407,11 +424,13 @@ def build_nfqws2_args(
             "--lua-desync=multisplit:pos=1,sniext+1,midsld:seqovl=2:seqovl_pattern=0x0000:strategy=3",
             f"--lua-desync=multisplit:{':'.join(split_opts)}",
             f"--lua-desync=hostfakesplit:{':'.join(host_opts)}",
+            "--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=flowery_tls:strategy=6",
             "--payload=http_req",
             f"--lua-desync=hostfakesplit:{':'.join(http_host_opts)}",
             "--lua-desync=multisplit:pos=host+1:strategy=2",
             "--lua-desync=multidisorder:pos=host+1:strategy=3",
         ])
+        args.extend(tcp_profile_args)
     return args
 
 

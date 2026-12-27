@@ -1,4 +1,4 @@
-# Flowery (Glue) 1.4.0 — Windows x64
+# Flowery (Glue) 1.4.1 — Windows x64
 
 Python для запуска этого комплекта не нужен.
 
@@ -11,7 +11,8 @@ Python для запуска этого комплекта не нужен.
 
 - Локальный HTTP/HTTPS CONNECT-прокси: `127.0.0.1:8118` (настраивается через системный прокси Windows).
 - Пакетный движок **Zapret 2 (`winws2.exe` + Lua)**:
-  - TCP `80, 443, 2053, 2083, 2087, 2096, 8443` + L7-фильтр `tls_anyport.txt`, оркестратор `flowery_circular:fails=2:retrans=2`.
+  - TCP `80, 443, 2053, 2083, 2087, 2096, 8443` + L7-фильтр `tls_anyport.txt`, ограниченный `--hostlist` + `--hostlist-auto` (и опциональным `exclude.txt`), оркестратор `flowery_circular:fails=2:retrans=2:inseq=16384` и **6 слотов** (включая безфейковый `seqovl=681`).
+  - Автономный **`AutoGuardian` (`/24`)**: сам отслеживает деградации подсетей, переводит их на безфейковые слоты (`2 → 3 → 6 → 4`), обновляет `flowery-seeds.lua` (включая глобальный `FLOWERY_DEFAULT_STRATEGY`) и мягко перезапускает управляемый `winws2.exe` без ручного вмешательства.
   - Автоматическая генерация `flowery-seeds.lua` (память `/24`-подсетей) при холодном запуске без ручных флагов.
   - Динамические L7-фильтры UDP для Discord IP Discovery и STUN без привязки к портам (`quic_initial` + `stun.bin`, `repeats=6`, `--out-range=-n4`), без модификации пакетов DTLS/SRTP/AV1.
 - Встроенный **Telegram WebSocket-прокси** (аналог `Flowseal/tg-ws-proxy`, чистый stdlib):

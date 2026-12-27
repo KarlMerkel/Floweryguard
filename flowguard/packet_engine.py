@@ -42,6 +42,56 @@ _WINWS_TCP_STATUS_CACHE: Dict[bool, Tuple[float, bool]] = {}
 _WINWS_TCP_STATUS_LOCK = threading.Lock()
 
 
+def build_winws2_hostlist(whitelist_path: str, output_path: str) -> Optional[str]:
+    """Строит нормализованный hostlist для winws2/nfqws2 из whitelist.txt (UTF-8 без BOM).
+
+    Отбрасывает пустые строки, #-комментарии и не-префиксные glob-маски,
+    нормализует ``*.example.com`` -> ``example.com`` (поддомены включаются автоматически)
+    и удаляет дубликаты с сохранением порядка. Возвращает ``output_path`` при >=1 домене, иначе ``None``.
+    """
+    if not whitelist_path or not os.path.isfile(whitelist_path) or not output_path:
+        return None
+
+    domains: List[str] = []
+    seen = set()
+    try:
+        with open(whitelist_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+            for raw_line in f:
+                entry = raw_line.strip().lower()
+                if not entry or entry.startswith("#"):
+                    continue
+                while entry.startswith("*."):
+                    entry = entry[2:]
+                entry = entry.strip(".")
+                # winws2/nfqws2 --hostlist не поддерживает glob-символы '*' и '?'
+                if not entry or "*" in entry or "?" in entry:
+                    continue
+                if entry in seen:
+                    continue
+                seen.add(entry)
+                domains.append(entry)
+    except OSError as exc:
+        logger.warning("[PacketEngine] Не удалось прочитать whitelist %s: %s", whitelist_path, exc)
+        return None
+
+    if not domains:
+        return None
+
+    try:
+        parent = os.path.dirname(os.path.abspath(output_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{output_path}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as out:
+            out.write("\n".join(domains) + "\n")
+        os.replace(tmp_path, output_path)
+    except OSError as exc:
+        logger.warning("[PacketEngine] Не удалось записать hostlist %s: %s", output_path, exc)
+        return None
+
+    return output_path
+
+
 @dataclass(frozen=True)
 class PacketProfile:
     """Декларативный профиль работы пакетного движка."""
@@ -317,6 +367,9 @@ class PacketEngine:
         udp_filter: Optional[str] = None,
         udp_voice_mode: str = "blob",
         enable_quic_desync: bool = False,
+        hostlist_file: Optional[str] = None,
+        auto_hostlist_file: Optional[str] = None,
+        hostlist_exclude_file: Optional[str] = None,
     ):
         base_dir = get_app_base_dir()
         candidate = os.path.join(base_dir, "zapret_bin")
@@ -354,6 +407,9 @@ class PacketEngine:
         self.udp_filter = udp_filter
         self.udp_voice_mode = udp_voice_mode or "blob"
         self.enable_quic_desync = bool(enable_quic_desync)
+        self.hostlist_file = hostlist_file
+        self.auto_hostlist_file = auto_hostlist_file
+        self.hostlist_exclude_file = hostlist_exclude_file
 
         self.process: Optional[subprocess.Popen] = None
         self.managed_by_us = False
@@ -610,6 +666,9 @@ class PacketEngine:
         udp_filter: Optional[str] = None,
         udp_voice_mode: Optional[str] = None,
         enable_quic_desync: Optional[bool] = None,
+        hostlist_file: Optional[str] = None,
+        auto_hostlist_file: Optional[str] = None,
+        hostlist_exclude_file: Optional[str] = None,
     ) -> List[str]:
         """Формирует аргументы запуска Zapret 2 (winws2.exe + Lua) с точечными --wf-raw-part."""
         effective_fooling = self.fooling if fooling is None else fooling
@@ -624,6 +683,9 @@ class PacketEngine:
         effective_tcp_ttl = self.tcp_ttl if tcp_ttl is None else tcp_ttl
         effective_udp_mode = (udp_voice_mode or self.udp_voice_mode or "blob").lower()
         effective_quic = self.enable_quic_desync if enable_quic_desync is None else bool(enable_quic_desync)
+        effective_hostlist = self.hostlist_file if hostlist_file is None else hostlist_file
+        effective_auto_hostlist = self.auto_hostlist_file if auto_hostlist_file is None else auto_hostlist_file
+        effective_hostlist_exclude = self.hostlist_exclude_file if hostlist_exclude_file is None else hostlist_exclude_file
         quic_filter = os.path.join(self.filter_dir, "windivert_part.quic_initial_ietf.txt")
         quic_blob = os.path.join(self.bin_dir, "quic_initial_www_google_com.bin")
         quic_enabled = bool(effective_quic and os.path.exists(quic_filter) and os.path.exists(quic_blob))
@@ -745,14 +807,30 @@ class PacketEngine:
                 split_opts.append("seqovl_pattern=flowery_tls")
             split_opts.append("strategy=4")
             hostfake_opts = ["midhost=midsld", f"repeats={hostfake_repeats}"] + tcp_fool + ["strategy=5"]
+            # Дополнительный безфейковый слот с перекрытием 681 Б (покрывает внешние GGC без fake/tcp_md5).
+            ovl681_opts = ["pos=1,midsld", "seqovl=681", "seqovl_pattern=flowery_tls", "strategy=6"]
             http_hostfake_opts = ["midhost=midsld", f"repeats={hostfake_repeats}"] + tcp_fool + ["strategy=1"]
             orch_name = "flowery_circular" if use_memory_orch else "circular"
-            args.extend([
+            tcp_profile_args: List[str] = [
                 "--new",
                 "--filter-tcp=80,443,2053,2083,2087,2096,8443",
+            ]
+            # Ограничение области действия TCP-профиля (в zapret2 --hostlist и --hostlist-auto объединяются по OR).
+            if effective_hostlist and os.path.isfile(effective_hostlist) and os.path.getsize(effective_hostlist) > 0:
+                tcp_profile_args.append(f"--hostlist={effective_hostlist}")
+            if effective_auto_hostlist:
+                tcp_profile_args.extend([
+                    f"--hostlist-auto={effective_auto_hostlist}",
+                    "--hostlist-auto-fail-threshold=2",
+                    "--hostlist-auto-fail-time=60",
+                    "--hostlist-auto-retrans-threshold=2",
+                ])
+            if effective_hostlist_exclude and os.path.isfile(effective_hostlist_exclude):
+                tcp_profile_args.append(f"--hostlist-exclude={effective_hostlist_exclude}")
+            tcp_profile_args.extend([
                 "--out-range=-s34228",
-                "--in-range=-s4096",
-                f"--lua-desync={orch_name}:fails=2:retrans=2",
+                "--in-range=-s16384",
+                f"--lua-desync={orch_name}:fails=2:retrans=2:inseq=16384",
                 "--payload=tls_client_hello",
                 f"--lua-desync=fake:{':'.join(fake_tls_opts)}",
                 f"--lua-desync=multidisorder:{':'.join(disorder_opts)}",
@@ -760,11 +838,13 @@ class PacketEngine:
                 f"--lua-desync=multisplit:{':'.join(ovl2_opts)}",
                 f"--lua-desync=multisplit:{':'.join(split_opts)}",
                 f"--lua-desync=hostfakesplit:{':'.join(hostfake_opts)}",
+                f"--lua-desync=multisplit:{':'.join(ovl681_opts)}",
                 "--payload=http_req",
                 f"--lua-desync=hostfakesplit:{':'.join(http_hostfake_opts)}",
                 "--lua-desync=multisplit:pos=host+1:strategy=2",
                 "--lua-desync=multidisorder:pos=host+1:strategy=3",
             ])
+            args.extend(tcp_profile_args)
 
         return args
 
@@ -787,6 +867,9 @@ class PacketEngine:
                 split_seqovl=int(self.split_seqovl or 0),
                 repeats=int(self.repeats or 6),
                 seeds_lua_path=seeds,
+                hostlist_file=kwargs.get("hostlist_file") if kwargs.get("hostlist_file") is not None else self.hostlist_file,
+                auto_hostlist_file=kwargs.get("auto_hostlist_file") if kwargs.get("auto_hostlist_file") is not None else self.auto_hostlist_file,
+                hostlist_exclude_file=kwargs.get("hostlist_exclude_file") if kwargs.get("hostlist_exclude_file") is not None else self.hostlist_exclude_file,
             )
         if self.is_v2:
             return self.build_winws2_args(**kwargs)
@@ -960,6 +1043,14 @@ class PacketEngine:
             self._last_stderr = str(exc)
             logger.error("[PacketEngine] Ошибка запуска nfqws2: %s", exc)
             return False
+
+    def reload_seeds(self) -> bool:
+        """Безопасно перезапускает управляемый winws2/nfqws2 для применения свежего flowery-seeds.lua."""
+        if not (self.managed_by_us and self.is_running()):
+            return False
+        logger.info("[PacketEngine] Перезапуск управляемого движка для подхвата обновлённого flowery-seeds.lua")
+        self.stop()
+        return self.start()
 
     def stop(self, force: bool = False) -> None:
         """Останавливает процесс winws/winws2, если он управлялся Flowery (или при force=True)."""

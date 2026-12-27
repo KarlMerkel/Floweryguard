@@ -82,9 +82,6 @@ def main():
             shutil.copytree(source / "ТСПУ", root / "ТСПУ", ignore=shutil.ignore_patterns("__pycache__", "*.log"))
         release = root / "Flowery_Release"
         release.mkdir()
-        for name in ("Floweryguard", "flowguard"):
-            shutil.copytree(source / "Flowery_Release" / name, release / name,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.log"))
         for base, target in ((source, root), (source / "Flowery_Release", release)):
             for pattern in ("*.bat", "config.ini", "whitelist.txt", "hosts.txt"):
                 for path in base.glob(pattern):

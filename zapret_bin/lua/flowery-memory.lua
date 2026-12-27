@@ -7,6 +7,7 @@ FLOWERY_SUBNET_SEEDS = FLOWERY_SUBNET_SEEDS or {}
 FLOWERY_SUBNET_CONFIRMED = FLOWERY_SUBNET_CONFIRMED or {}
 FLOWERY_UDP_SEEDS = FLOWERY_UDP_SEEDS or {}
 FLOWERY_UDP_CONFIRMED = FLOWERY_UDP_CONFIRMED or {}
+FLOWERY_DEFAULT_STRATEGY = FLOWERY_DEFAULT_STRATEGY or nil
 
 local function flowery_subnet_key(desync)
 	local ip = host_ip and host_ip(desync) or nil
@@ -33,6 +34,9 @@ local function flowery_run_circular(ctx, desync, seeds_tbl, confirmed_tbl, tag)
 			prev_strategy = hrec.nstrategy
 			if not hrec.nstrategy and subnet then
 				local seed = confirmed_tbl[subnet] or seeds_tbl[subnet]
+				if not seed and tag == "flowery_circular" and type(FLOWERY_DEFAULT_STRATEGY) == "number" and FLOWERY_DEFAULT_STRATEGY >= 1 then
+					seed = FLOWERY_DEFAULT_STRATEGY
+				end
 				if type(seed) == "number" and seed >= 1 then
 					hrec.nstrategy = seed
 					prev_strategy = seed

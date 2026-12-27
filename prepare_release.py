@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import zipfile
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 USER_FILES = {'strategy_scores.json', 'strategy_overrides.json', 'dns_snapshot.json',
               'mtu_snapshot.json', '.env'}
 
@@ -50,7 +50,6 @@ def collect_source(root):
     files = {}
     folders = {
         'flowguard': {'.py'}, 'Floweryguard': {'.py'}, 'tests': {'.py'},
-        'Flowery_Release/flowguard': {'.py'}, 'Flowery_Release/Floweryguard': {'.py'},
         'packaging': {'.ini', '.json', '.txt', '.md'},
         'relay': {'.js', '.mjs', '.md'},
         'zapret_bin': {'.exe', '.dll', '.sys', '.bin', '.lua', '.gz', '.txt'},

@@ -63,6 +63,7 @@ jobs:
             --hidden-import flowguard.voice_probe \
             --hidden-import flowguard.proxy_server \
             --hidden-import flowguard.packet_engine \
+            --hidden-import flowguard.auto_guardian \
             --hidden-import flowguard.dns_router \
             --hidden-import flowguard.strategy_synthesizer \
             --add-data "whitelist.txt:." \

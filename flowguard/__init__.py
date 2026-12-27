@@ -1,6 +1,6 @@
 """Flowery (Glue) — DPI bypass tool для мобильного тетеринга."""
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 __author__ = "Flowery Team"
 
 import sys

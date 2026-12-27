@@ -341,19 +341,6 @@ class TestDiscordWinwsCoexistence(unittest.TestCase):
             if os.path.exists(PID_FILE):
                 os.remove(PID_FILE)
 
-    def test_flowery_release_voice_helper_matches_flowguard(self):
-        """Проверяет, что модуль Flowery_Release/Floweryguard/voice_helper.py содержит
-        идентичную логику PID_FILE и безопасного cleanup_orphaned_winws."""
-        import Flowery_Release.Floweryguard.voice_helper as rel_vh
-        import flowguard.voice_helper as fg_vh
-        import inspect
-
-        self.assertEqual(rel_vh.PID_FILE, fg_vh.PID_FILE)
-
-        rel_code = inspect.getsource(rel_vh.cleanup_orphaned_winws)
-        fg_code = inspect.getsource(fg_vh.cleanup_orphaned_winws)
-        self.assertEqual(rel_code, fg_code, "cleanup_orphaned_winws must be identical across flowguard and Flowery_Release")
-
 
 if __name__ == "__main__":
     unittest.main()

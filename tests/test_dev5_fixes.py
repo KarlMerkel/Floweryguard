@@ -348,6 +348,7 @@ class TestDev5Fixes(unittest.TestCase):
             return [sock2], [], []
 
         with patch('flowguard.proxy.is_replayable_client_hello', return_value=True), \
+             patch('flowguard.proxy.is_winws_tcp_filtering_active', return_value=False), \
              patch('flowguard.proxy.select.select', side_effect=fake_select):
             self.proxy._continue_tls_selection(
                 client, 'arbitrary.example', 'arbitrary.example', 443,

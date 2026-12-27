@@ -6,7 +6,7 @@ Verifies:
 2. Chromium Preconnect Pool Timeout (60s minimum for HTTP CONNECT)
 3. Concurrency Semaphore Expansion (1024 slots for 300s keep-alive)
 4. Connection Timeout (5.0s, no 4.0s clamp) and Transient IP Ban Relaxation (30.0s)
-5. Strict Synchronization between flowguard/ and Flowery_Release/Floweryguard/
+5. Socket and Semaphore Contracts on single flowguard/ tree
 """
 
 import unittest
@@ -25,7 +25,6 @@ from flowguard.proxy import (
     is_ip_dead,
     _DEAD_IP_CACHE,
 )
-import Flowery_Release.Floweryguard.proxy as release_proxy
 
 
 class TestNetworkSubsystemHardening(unittest.TestCase):
@@ -34,8 +33,6 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         self.proxy = DPIBypassProxy(self.config)
         self.proxy.shadow_prober = MagicMock()
         self.proxy.is_running = True
-        self.release_proxy_inst = release_proxy.DPIBypassProxy(self.config)
-        self.release_proxy_inst.is_running = True
 
     # -------------------------------------------------------------------------
     # 1. Graceful Socket Teardown (Winsock TCP RST Prevention & Symmetrical FIN)
@@ -46,16 +43,6 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         mock_sock.fileno.return_value = 123
 
         _safe_close_socket(mock_sock)
-
-        mock_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
-        mock_sock.close.assert_called_once()
-
-    def test_safe_close_socket_release_uses_shut_rdwr(self):
-        """Flowery_Release _safe_close_socket обязан вызывать shutdown(socket.SHUT_RDWR)."""
-        mock_sock = MagicMock(spec=socket.socket)
-        mock_sock.fileno.return_value = 123
-
-        release_proxy._safe_close_socket(mock_sock)
 
         mock_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
         mock_sock.close.assert_called_once()
@@ -77,7 +64,6 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         """_safe_close_socket(None) не должен вызывать исключений."""
         try:
             _safe_close_socket(None)
-            release_proxy._safe_close_socket(None)
         except Exception as e:
             self.fail(f"_safe_close_socket(None) raised exception: {e}")
 
@@ -107,22 +93,6 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         # Окончательное безопасное закрытие сокетов в finally
         client_sock.close.assert_called()
         target_sock.close.assert_called()
-
-    def test_pipe_sockets_server_eof_release_proxy_inst(self):
-        """Аналогичная проверка корректного FIN и немедленного выхода для Flowery_Release."""
-        client_sock = MagicMock(spec=socket.socket)
-        target_sock = MagicMock(spec=socket.socket)
-        target_sock.recv.return_value = b""
-
-        with patch("select.select") as mock_select:
-            mock_select.return_value = ([target_sock], [], [])
-
-            start_t = time.time()
-            self.release_proxy_inst._pipe_sockets(client_sock, target_sock, host="example.com", strategy="direct")
-            duration = time.time() - start_t
-
-        self.assertLess(duration, 1.0)
-        client_sock.shutdown.assert_any_call(socket.SHUT_WR)
 
     def test_pipe_sockets_client_half_close_forwards_remaining_data(self):
         """Когда клиент отправляет EOF (Half-Close), _pipe_sockets обязан:
@@ -204,23 +174,6 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         timeout_calls = [call[0][0] for call in client_sock.settimeout.call_args_list]
         self.assertIn(15.0, timeout_calls)
 
-    def test_chromium_preconnect_timeout_release_inst(self):
-        """Проверка Flowery_Release для preconnect timeout."""
-        self.release_proxy_inst.config.set_override("early_connect", True)
-        self.release_proxy_inst.timeout = 15.0
-
-        client_sock = MagicMock(spec=socket.socket)
-        client_sock.recv.side_effect = [
-            b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
-            b"",
-        ]
-
-        with patch.object(self.release_proxy_inst, "_connect_target", return_value=None):
-            self.release_proxy_inst._handle_client(client_sock, ("127.0.0.1", 12345))
-
-        timeout_calls = [call[0][0] for call in client_sock.settimeout.call_args_list]
-        self.assertIn(15.0, timeout_calls)
-
     def test_chromium_preconnect_timeout_preserves_higher_config_timeout(self):
         """Если в конфигурации задан таймаут выше 60с (например 90.0с), должен применяться именно он."""
         self.proxy.config.set_override("early_connect", False)
@@ -251,21 +204,13 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
         self.assertIsInstance(sem, threading.BoundedSemaphore)
         self.assertEqual(sem._value, 1024)
 
-        # Flowery_Release
-        rel_sem = self.release_proxy_inst._concurrency_sem
-        self.assertIsInstance(rel_sem, threading.BoundedSemaphore)
-        self.assertEqual(rel_sem._value, 1024)
-
     # -------------------------------------------------------------------------
     # 4. Connection Timeout and Transient IP Ban Relaxation
     # -------------------------------------------------------------------------
     def test_connect_target_default_timeout_is_5_seconds(self):
         """_connect_target должен использовать baseline таймаут 5.0с (вместо 2.0с) для мобильных сетей."""
         source_flowguard = inspect.getsource(self.proxy._connect_target)
-        source_release = inspect.getsource(self.release_proxy_inst._connect_target)
-
         self.assertIn("min(5.0, float(self.timeout))", source_flowguard)
-        self.assertIn("min(5.0, float(self.timeout))", source_release)
 
     def test_single_candidate_timeout_is_full_5s_not_clamped_to_4(self):
         """_connect_target для одиночного IP не должен ограничивать таймаут значением 4.0с
@@ -278,38 +223,24 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
             mock_sock = MagicMock()
             mock_sock_cls.return_value = mock_sock
 
-            # flowguard
             self.proxy._connect_target(test_ip, 443, target_ip=None)
             timeout_calls = [call[0][0] for call in mock_sock.settimeout.call_args_list]
             self.assertIn(5.0, timeout_calls)
             self.assertNotIn(4.0, timeout_calls)
-
-            # Flowery_Release
-            mock_sock.reset_mock()
-            self.release_proxy_inst._connect_target(test_ip, 443, target_ip=None)
-            timeout_calls_rel = [call[0][0] for call in mock_sock.settimeout.call_args_list]
-            self.assertIn(5.0, timeout_calls_rel)
-            self.assertNotIn(4.0, timeout_calls_rel)
 
         mark_ip_working(test_ip)
 
     def test_fast_fallback_budget_is_8_seconds(self):
         """MAX_FALLBACK_BUDGET обязан быть равен 8.0с для надежности мобильных сетей."""
         source_flowguard = inspect.getsource(self.proxy._handshake_with_fast_fallback)
-        source_release = inspect.getsource(self.release_proxy_inst._handshake_with_fast_fallback)
-
         self.assertIn("MAX_FALLBACK_BUDGET = 8.0", source_flowguard)
-        self.assertIn("MAX_FALLBACK_BUDGET = 8.0", source_release)
 
     def test_fast_path_does_not_poison_current_ip(self):
         """В Fast-Path для YouTube/Discord при сбое Попытки 1 IP НЕ должен помечаться мертвым,
         чтобы не блокировать единственный GGC узел или Anycast IP.
         """
         source_flowguard = inspect.getsource(self.proxy._handshake_with_fast_fallback)
-        source_release = inspect.getsource(self.release_proxy_inst._handshake_with_fast_fallback)
-
         self.assertNotIn("mark_ip_dead(current_ip", source_flowguard)
-        self.assertNotIn("mark_ip_dead(current_ip", source_release)
 
     def test_transient_connect_failure_only_deprioritizes_route(self):
         """Кратковременный таймаут на мобильной сети не банит IP глобально: маршрут этого хоста
@@ -338,24 +269,14 @@ class TestNetworkSubsystemHardening(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 5. Strict Synchronization between flowguard/ and Flowery_Release/
     # -------------------------------------------------------------------------
-    def test_codebase_synchronization_proxy_py(self):
-        """Проверяет синхронность ключевых параметров между flowguard и Flowery_Release."""
-        # 1. BoundedSemaphore value
-        self.assertEqual(self.proxy._concurrency_sem._value, self.release_proxy_inst._concurrency_sem._value)
-
-        # 2. _safe_close_socket implementation
+    def test_codebase_socket_and_semaphore_contracts(self):
+        """Проверяет ключевые контракты прокси (семафор, SHUT_RDWR, FIN при EOF)."""
+        self.assertEqual(self.proxy._concurrency_sem._value, 1024)
         src1 = inspect.getsource(_safe_close_socket)
-        src2 = inspect.getsource(release_proxy._safe_close_socket)
         self.assertIn("sock.shutdown(socket.SHUT_RDWR)", src1)
-        self.assertIn("sock.shutdown(socket.SHUT_RDWR)", src2)
         self.assertNotIn("sock.shutdown(socket.SHUT_WR)", src1)
-        self.assertNotIn("sock.shutdown(socket.SHUT_WR)", src2)
-
-        # 3. _pipe_sockets server EOF break
         src_pipe1 = inspect.getsource(self.proxy._pipe_sockets)
-        src_pipe2 = inspect.getsource(self.release_proxy_inst._pipe_sockets)
         self.assertIn("client_sock.shutdown(socket.SHUT_WR)", src_pipe1)
-        self.assertIn("client_sock.shutdown(socket.SHUT_WR)", src_pipe2)
 
 
 if __name__ == "__main__":

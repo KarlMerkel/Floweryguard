@@ -643,7 +643,9 @@ class TestDiscordMediaDeepFixes(unittest.TestCase):
 
     def test_winws_strict_isolation_does_not_disable_proxy_desync(self):
         """strict=True изолирован от fallback кэша и не возвращает True при внешнем winws без подтвержденных аргументов."""
-        from flowguard.voice_helper import is_winws_tcp_filtering_active, VoiceHelper
+        from flowguard.voice_helper import is_winws_tcp_filtering_active, VoiceHelper, invalidate_tcp_status_cache
+        invalidate_tcp_status_cache()
+        self.addCleanup(invalidate_tcp_status_cache)
         ext_vh = VoiceHelper(mode="proxy")
         ext_vh.managed_by_us = False
 

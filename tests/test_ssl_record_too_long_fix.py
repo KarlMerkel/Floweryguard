@@ -34,6 +34,9 @@ class TestSSLRecordTooLongFix(unittest.TestCase):
             tls_record_frag=self.config.tls_record_frag,
         )
         self.proxy.shadow_prober = MagicMock()
+        _ww_patch = patch("flowguard.proxy.is_winws_tcp_filtering_active", return_value=False)
+        _ww_patch.start()
+        self.addCleanup(_ww_patch.stop)
 
     def test_no_502_bad_gateway_sent_over_tls_tunnel(self):
         """После отправки '200 Connection Established' прокси находится в TLS-режиме

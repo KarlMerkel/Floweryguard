@@ -13,7 +13,7 @@ Telegram Desktop / мобильного клиента и туннелирует
   2) DNS через DNSRouter для kws{dc}.web.telegram.org / kws{dc}-1.web.telegram.org,
   3) резервные официальные адреса DC (при сбое/таймауте DNS-адреса),
   4) откат на прямое TCP-соединение (если fallback_tcp=true).
-- Ограниченный по времени кэш недоступных кандидатов (TTL 60 с), чтобы не тормозить переподключения.
+- Ограниченный по времени кэш недоступных кандидатов с экспоненциальным backoff (60 -> 120 -> 240 -> 480 с), чтобы не тормозить переподключения.
 - Полная проверка TLS-сертификата и Sec-WebSocket-Accept, обработка Ping/Pong/Close и хвоста после 101.
 """
 
@@ -29,7 +29,7 @@ import ssl
 import struct
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     from flowguard.dns_router import DNSRouter
@@ -467,6 +467,9 @@ class TGWSProxyServer:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._bad_candidates: Dict[Tuple[str, str], float] = {}
+        self._bad_failures: Dict[Tuple[str, str], int] = {}
+        self._good_candidates: Dict[Tuple[int, str], str] = {}
+        self._probing_stale: Set[Tuple[str, str]] = set()
 
         self.active_connections = 0
         self.ws_connections = 0
@@ -555,29 +558,75 @@ class TGWSProxyServer:
             if ip not in raw:
                 raw.append(ip)
 
-        fresh: List[str] = []
-        stale: List[str] = []
         with self._lock:
+            good_ip = self._good_candidates.get((dc, host))
+            if good_ip:
+                if good_ip in raw:
+                    raw.remove(good_ip)
+                raw.insert(0, good_ip)
+
+            fresh: List[str] = []
+            stale: List[str] = []
+            expired_probing: List[str] = []
             for ip in raw:
-                exp = self._bad_candidates.get((host, ip), 0.0)
+                key = (host, ip)
+                exp = self._bad_candidates.get(key, 0.0)
                 if exp > now:
                     stale.append(ip)
+                elif exp > 0.0 and key in self._probing_stale:
+                    # Backoff истёк, но другой поток уже активно перепроверяет этот (host, ip)
+                    expired_probing.append(ip)
                 else:
-                    if exp:
-                        self._bad_candidates.pop((host, ip), None)
                     fresh.append(ip)
-        return fresh + stale
+
+        if fresh:
+            return fresh
+        if self.fallback_tcp:
+            return []
+        if stale:
+            return stale[:1]
+        return expired_probing[:1]
+
+    def _mark_good_candidate(self, dc: int, host: str, ip: str) -> None:
+        key = (host, ip)
+        with self._lock:
+            self._bad_candidates.pop(key, None)
+            self._bad_failures.pop(key, None)
+            if self._good_candidates.get((dc, host)) != ip:
+                self._good_candidates[(dc, host)] = ip
 
     def _mark_bad_candidate(self, host: str, ip: str) -> None:
+        key = (host, ip)
         with self._lock:
-            self._bad_candidates[(host, ip)] = time.monotonic() + self.bad_ip_ttl
+            fails = self._bad_failures.get(key, 0) + 1
+            self._bad_failures[key] = fails
+            backoff = self.bad_ip_ttl * (2 ** min(fails - 1, 3))
+            self._bad_candidates[key] = time.monotonic() + backoff
 
     def _open_ws_for_dc(self, dc: int, is_media: bool) -> Optional[_BufferedSocket]:
         hosts = [f"kws{dc}-1.web.telegram.org", f"kws{dc}.web.telegram.org"] if is_media else [f"kws{dc}.web.telegram.org"]
         for host in hosts:
-            for ip in self._candidate_ws_ips(host, dc):
+            candidates = self._candidate_ws_ips(host, dc)
+            for idx, ip in enumerate(candidates):
                 if self._stop_event.is_set():
                     return None
+                key = (host, ip)
+                has_other_candidates = idx < len(candidates) - 1
+                acquired_probe = False
+                now = time.monotonic()
+                with self._lock:
+                    exp = self._bad_candidates.get(key, 0.0)
+                    if 0.0 < exp <= now:
+                        if key in self._probing_stale:
+                            if has_other_candidates or self.fallback_tcp:
+                                logger.debug(
+                                    "[TGWSProxy] Пропуск %s (%s): перепроверка уже выполняется другим потоком",
+                                    host, ip,
+                                )
+                                continue
+                        else:
+                            self._probing_stale.add(key)
+                            acquired_probe = True
                 try:
                     ws_sock, _ = open_tg_ws_tunnel(
                         host=host,
@@ -586,11 +635,16 @@ class TGWSProxyServer:
                         timeout=self.connect_timeout,
                         ssl_context=self._ssl_context,
                     )
+                    self._mark_good_candidate(dc, host, ip)
                     logger.debug("[TGWSProxy] WS OK DC%d -> %s (%s)", dc, host, ip)
                     return ws_sock
                 except Exception as exc:
                     self._mark_bad_candidate(host, ip)
                     logger.debug("[TGWSProxy] WS fail DC%d %s (%s): %s", dc, host, ip, exc)
+                finally:
+                    if acquired_probe:
+                        with self._lock:
+                            self._probing_stale.discard(key)
         return None
 
     def _handle_client(self, client: socket.socket) -> None:

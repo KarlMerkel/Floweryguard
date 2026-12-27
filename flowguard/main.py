@@ -545,6 +545,25 @@ class FloweryApp:
         if hasattr(self.proxy_server, "strategy_engine") and self.proxy_server.strategy_engine:
             self.proxy_server.strategy_engine.set_network_context(self.current_network_fp)
         self.detector = NetworkDetector()
+        try:
+            from flowguard.packet_engine import build_winws2_hostlist
+        except ImportError:
+            from Floweryguard.packet_engine import build_winws2_hostlist
+        app_base_dir = get_app_base_dir()
+        _, wl_path = load_whitelist_domains(self.config.whitelist_file)
+        hostlist_path = None
+        if wl_path:
+            hostlist_path = build_winws2_hostlist(
+                wl_path,
+                os.path.join(app_base_dir, "winws2_hostlist.txt"),
+            )
+        auto_hostlist_path = (
+            os.path.join(app_base_dir, "winws2_auto_hostlist.txt")
+            if not self.config.only_target_domains
+            else None
+        )
+        exclude_candidate = os.path.join(app_base_dir, "exclude.txt")
+        exclude_path = exclude_candidate if os.path.isfile(exclude_candidate) else None
         self.packet_engine = VoiceHelper(
             fooling="none",
             autottl=False,
@@ -558,8 +577,24 @@ class FloweryApp:
             tcp_fooling=self.config.packet_desync_fooling,
             tcp_autottl=self.config.packet_desync_autottl,
             tcp_ttl=self.config.packet_desync_ttl,
+            hostlist_file=hostlist_path,
+            auto_hostlist_file=auto_hostlist_path,
+            hostlist_exclude_file=exclude_path,
         )
         self.voice_helper = self.packet_engine
+        try:
+            from flowguard.auto_guardian import AutoGuardian
+            from flowguard.strategy_synthesizer import SubnetStrategyMemory
+        except ImportError:
+            from Floweryguard.auto_guardian import AutoGuardian
+            from Floweryguard.strategy_synthesizer import SubnetStrategyMemory
+        self.auto_guardian = AutoGuardian(
+            memory=SubnetStrategyMemory(path=os.path.join(app_base_dir, "subnet_memory.json")),
+            packet_engine=self.packet_engine,
+            seeds_lua_path=os.path.join(app_base_dir, "flowery-seeds.lua"),
+            network_fp=self.current_network_fp or "default",
+        )
+        self.proxy_server.auto_guardian = self.auto_guardian
         try:
             from flowguard.tg_ws_proxy import TGWSProxyServer
         except ImportError:
@@ -596,6 +631,8 @@ class FloweryApp:
         self.current_network_fp = network_fp
         if hasattr(self.proxy_server, "strategy_engine") and self.proxy_server.strategy_engine:
             self.proxy_server.strategy_engine.set_network_context(network_fp)
+        if getattr(self, "auto_guardian", None) is not None:
+            self.auto_guardian.on_network_change(network_fp)
         self.tray_icon.update_tooltip(f"Flowery (Glue) — {prof_name}")
         logger.info(f"Динамическая смена сети ({network_fp}) -> применён профиль '{prof_name}'")
         if self._is_active:
@@ -1496,6 +1533,13 @@ class FloweryApp:
                 else f"\033[90mВЫКЛ\033[0m (порт {self.config.tg_ws_port})"
             )
             print(f"  - Telegram WS Proxy: {tg_label}")
+        if getattr(self, "auto_guardian", None) is not None:
+            ag_st = self.auto_guardian.status_summary()
+            ds_info = f", базовый слот: {ag_st['default_strategy']}" if ag_st.get("default_strategy") else ""
+            print(
+                f"  - AutoGuardian (/24): \033[92mАКТИВЕН\033[0m "
+                f"(подсетей: {ag_st['tracked_subnets']}, авто-адаптаций: {ag_st['adaptations']}{ds_info})"
+            )
         print()
 
     def cleanup(self, force: bool = False) -> bool:
@@ -1518,6 +1562,8 @@ class FloweryApp:
 
             # Восстановление после сна должно закончиться до отката реестра.
             attempt("монитор сна", self.power_watchdog.stop)
+            if getattr(self, "auto_guardian", None) is not None:
+                attempt("AutoGuardian", self.auto_guardian.stop)
             attempt("монитор сети", self.profile_mgr.stop_network_monitor)
             if self.proxy_mgr._is_active:
                 attempt("системный прокси", self.proxy_mgr.disable)
@@ -1752,6 +1798,8 @@ class FloweryApp:
         # в ядро и появиться в списке процессов до первых клиентских подключений.
         if self.config.discord_voice_udp:
             self._ensure_packet_seeds(quiet=quiet)
+            if getattr(self, "auto_guardian", None) is not None and getattr(self.auto_guardian, "memory", None) is not None:
+                self.auto_guardian.memory.load()
             if self.voice_helper.start():
                 logger.info("[Main] VoiceHelper запущен")
                 # Даём WinDivert64.sys полностью инициализироваться в ядре перед запуском прокси
@@ -1800,6 +1848,8 @@ class FloweryApp:
                 logger.warning("[Main] SystemProxyManager: не удалось включить системный прокси Windows")
 
         self.power_watchdog.start()
+        if getattr(self, "auto_guardian", None) is not None:
+            self.auto_guardian.start()
         self.profile_mgr.start_network_monitor(self.config, on_switch_callback=self._on_profile_switched)
         return True
 
@@ -1868,10 +1918,15 @@ def main():
     if not (args.status or args.detect or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.calibrate or args.clean):
         check_admin_or_elevate(auto_elevate=True)
 
-    # Одиночный экземпляр: авто-перезапуск старых копий без необходимости ручного вызова stop.bat
+    # Одиночный экземпляр: предотвращаем конфликт портов и драйвера WinDivert
     if not (args.clean or args.status or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.detect or args.fix_ttl or args.calibrate or args.synthesize):
         if not acquire_single_instance_mutex():
-            print("[*] Flowery уже запущен. Сначала завершите предыдущий экземпляр через меню или Ctrl+C.")
+            print("[*] Flowery уже запущен — проверьте иконку в системном трее.")
+            if sys.stdin and sys.stdin.isatty():
+                try:
+                    input("Нажмите Enter для закрытия окна...")
+                except (EOFError, KeyboardInterrupt):
+                    pass
             return
 
     app = FloweryApp()

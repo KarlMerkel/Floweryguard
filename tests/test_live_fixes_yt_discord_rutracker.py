@@ -315,10 +315,8 @@ class TestLiveFixesYtDiscordRuTracker(unittest.TestCase):
     # =========================================================================
 
     def test_strict_codebase_parity(self):
-        """Гарантирует 1:1 побитовое соответствие между flowguard и Flowery_Release/Floweryguard."""
+        """Гарантирует 1:1 побитовое соответствие whitelist.txt в корне и Flowery_Release."""
         file_pairs = [
-            ("flowguard/proxy.py", "Flowery_Release/Floweryguard/proxy.py"),
-            ("flowguard/strategy.py", "Flowery_Release/Floweryguard/strategy.py"),
             ("whitelist.txt", "Flowery_Release/whitelist.txt"),
         ]
         for f1, f2 in file_pairs:

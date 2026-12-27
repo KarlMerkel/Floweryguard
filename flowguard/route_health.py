@@ -19,6 +19,7 @@ class TransferProgress:
         self._awaiting_reply = False
         self._awaiting_since = None
         self._unanswered_client_bytes = 0
+        self._response_turns = 0
         self._record_header = bytearray()
         self._record_remaining = 0
         self._records_valid = True
@@ -72,6 +73,8 @@ class TransferProgress:
 
     def received(self, count, now, data=None):
         if count:
+            if self._awaiting_reply:
+                self._response_turns += 1
             self._awaiting_reply = False
             self._awaiting_since = None
             self._unanswered_client_bytes = 0
@@ -86,11 +89,32 @@ class TransferProgress:
 
     @property
     def stall_window(self):
-        """Ожидание ответа или незавершённой TLS-записи, а не диапазон объёма."""
-        return (self.incomplete_record or
-                (0 < self.client_bytes < 32768 and self.server_bytes == 0) or
-                (self._awaiting_reply and 0 < self._unanswered_client_bytes < 32768
-                 and not self.proven))
+        """Ожидание ответа или незавершённой TLS-записи в зоне раннего обрыва."""
+        if self.incomplete_record:
+            return True
+        if 0 < self.client_bytes < 32768 and self.server_bytes == 0:
+            return True
+        # Ранняя пост-ответная зона возможного обрыва ТСПУ:
+        # 1) крупный неотвеченный запрос клиента (>= 512 Б) после TLS handshake / SETTINGS;
+        # 2) мелкий клиентский кадр (< 512 Б) сразу после первого 16 КБ-ответа (не трогая короткие ответы < 12288 Б).
+        if not (
+            self._awaiting_reply
+            and not self.proven
+            and self._response_turns <= 2
+            and (
+                self.first_sent is None
+                or self._awaiting_since is None
+                or (self._awaiting_since - self.first_sent) < 20.0
+            )
+        ):
+            return False
+        if 512 <= self._unanswered_client_bytes < 32768:
+            return True
+        return (
+            0 < self._unanswered_client_bytes < 512
+            and 12288 <= self.server_bytes < 65536
+            and self._response_turns == 1
+        )
 
     def finish(self, reason, now):
         if reason == 'client_eof' and self.client_closed_at is not None:

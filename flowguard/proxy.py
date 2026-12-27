@@ -796,6 +796,25 @@ class DPIBypassProxy:
         self._logged_whitelisted_lock = threading.Lock()
         self.bytes_tx = 0
         self.bytes_rx = 0
+        self.auto_guardian = None
+
+    def _notify_guardian(
+        self,
+        host: str,
+        ip: str,
+        port: int,
+        kind: str,
+        tx_bytes: int = 0,
+        rx_bytes: int = 0,
+    ) -> None:
+        """Передаёт обезличенное наблюдение в AutoGuardian без влияния на клиентский поток."""
+        guardian = getattr(self, "auto_guardian", None)
+        if guardian is None or not ip:
+            return
+        try:
+            guardian.on_observation(host, ip, port=port, kind=kind, tx_bytes=tx_bytes, rx_bytes=rx_bytes)
+        except Exception as exc:
+            logger.debug("[AutoGuardian] Ошибка обработки наблюдения: %s", exc)
 
     @staticmethod
     def _is_ncsi_request(host: str, path: str = "/") -> bool:
@@ -2598,6 +2617,11 @@ class DPIBypassProxy:
             current_sock, first_packet, target_host, ip=current_ip, target_port=target_port
         )
         fixed_strategy = self._fixed_strategy(effective_host)
+        route_health = getattr(self, "route_health", None)
+        initial_ip_status = (
+            route_health.status(network, effective_host, target_port, current_ip)
+            if route_health is not None and current_ip else "unknown"
+        )
 
         def finish_selection(preferred):
             entry = _RESOLVED_IPS_CACHE.get((network, target_host.lower().rstrip('.')))
@@ -2775,6 +2799,17 @@ class DPIBypassProxy:
             winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
         except Exception:
             winws_tcp_active = False
+        if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop" and not is_rotated_ip:
+            if current_ip:
+                self._record_route_failure(effective_host, target_port, current_ip, network)
+                self._notify_guardian(effective_host, current_ip, target_port, "silent_drop")
+            if initial_ip_status == "suspect":
+                logger.info(
+                    f"[+] Fast-Fallback: {effective_host} -> пропуск повторного 'direct' "
+                    f"на проблемном IP {current_ip} (уже suspect в route_health)"
+                )
+                _safe_close_socket(new_sock)
+                return finish_selection(strat1)
         if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop":
             # При silent_drop и активном winws/winws2 не накладываем двойной user-space десинк:
             # повтор идёт в режиме direct, позволяя circular в winws2 сменить стратегию (напр. на pure multidisorder).
@@ -2810,6 +2845,9 @@ class DPIBypassProxy:
         status3, resp3, _ = probe(new_sock, new_ip, strat3, base_rtt_new, 3)
         if status3 == "success":
             return new_sock, strat3, effective_host, resp3
+        if status3 == "silent_drop" and winws_tcp_active and fixed_strategy is None and not is_rotated_ip and new_ip:
+            self._record_route_failure(effective_host, target_port, new_ip, network)
+            self._notify_guardian(effective_host, new_ip, target_port, "silent_drop")
         _safe_close_socket(new_sock)
         return finish_selection(strat3)
     def _obfuscate_http_request(self, raw_req: bytes, host: Optional[str] = None) -> bytes:
@@ -3010,11 +3048,19 @@ class DPIBypassProxy:
                 time.monotonic() - started, reason, outcome, len(initial_response), progress.incomplete_record)
             if outcome == 'suspect':
                 record_suspect(progress, reason)
+                self._notify_guardian(
+                    host, target_ip, port, "post_handshake_stall",
+                    tx_bytes=progress.client_bytes, rx_bytes=progress.server_bytes,
+                )
             elif (outcome == 'progress' and not suspect_recorded and
                   reason in ('server_eof', 'client_eof') and host and strategy and strategy != 'http' and
                   (evidence_route is None or evidence.summary(evidence_route).preference not in ('suspect', 'mixed')) and
                   network == getattr(self.strategy_engine, '_current_network', 'default')):
                 self.strategy_engine.record_success(host, strategy, ip=target_ip)
+                self._notify_guardian(
+                    host, target_ip, port, "progress",
+                    tx_bytes=progress.client_bytes, rx_bytes=progress.server_bytes,
+                )
         finally:
             _safe_close_socket(client_sock)
             _safe_close_socket(target_sock)
