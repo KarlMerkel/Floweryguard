@@ -48,7 +48,7 @@ jobs:
       - name: Run unit tests on Linux
         run: |
           python -m compileall -q flowguard tests
-          python -m unittest tests.test_linux_backend tests.test_tg_ws_proxy tests.test_voice_probe tests.test_auto_seeds tests.test_route_policy_contract tests.test_explicit_routing_options -v
+          python -m unittest tests.test_linux_backend tests.test_tg_ws_proxy tests.test_voice_probe tests.test_auto_seeds tests.test_route_policy_contract tests.test_explicit_routing_options tests.test_socks_and_system_proxy tests.test_client_compatibility_contract tests.test_stall_window_fix tests.test_winws2_scope tests.test_auto_guardian tests.test_tg_and_watchdog_fixes tests.test_winws_fallback_and_proxy_override -v
 
       - name: Build Flowery Linux binary and archive
         run: |
@@ -84,6 +84,7 @@ jobs:
           cp -r zapret_bin/lua "dist/${PKG}/zapret_bin/lua"
           cp zapret_bin/*.bin "dist/${PKG}/zapret_bin/"
           "dist/${PKG}/Flowery" --help >/dev/null
+          "dist/${PKG}/Flowery" --self-check
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           echo "ARCHIVE=dist/${PKG}.tar.gz" >> "$GITHUB_ENV"

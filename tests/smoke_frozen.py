@@ -92,6 +92,10 @@ def main():
         if {path: path.read_bytes() for path in root.rglob('*.log')} != log_files:
             raise RuntimeError('Просмотрщик создал или изменил журнал сессии')
 
+        self_check_output = run('--self-check')
+        if 'пройдена' not in self_check_output.lower():
+            raise RuntimeError('EXE --self-check не подтвердил прохождение проверки')
+
         if args.network:
             config.write_text(config.read_text(encoding='utf-8').replace('preferred', 'disabled'), encoding='utf-8')
             output = run('--test', timeout=180)

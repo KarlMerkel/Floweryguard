@@ -30,6 +30,12 @@
 - В `PowerWatchdog` ([power_watchdog.py](flowguard/power_watchdog.py)) добавлен флаг `_recovery_in_progress` и увеличен `_recovery_cooldown` до `8.0 с` (устранён двойной запуск восстановления после сна).
 - Удалена дублирующая копия кода `Flowery_Release/Floweryguard` и `Flowery_Release/flowguard` (−21 000 строк) — оставлено единое дерево `flowguard/`.
 
+### 6. Совместимость с Java, играми и SOCKS5/SOCKS4a + самопроверка
+- Системный `ProxyServer` в реестре Windows теперь пишется в явном формате WinINet **`http=127.0.0.1:8118;https=127.0.0.1:8118`** (без навязывания `socks=`/`ftp=` для Java и игровых TCP-сокетов), а `ensure_active()` и `PowerWatchdog` автоматически обновляют устаревший голый формат.
+- В `ProxyOverride` локальные исключения (`<local>`, `localhost`, `127.*`, RFC 1918) перенесены в начало списка с дедупликацией и контролем лимита WinINet (`2048` симв.).
+- Локальный прокси (`DPIBypassProxy` и `AsyncProxyServer`) переведён в mixed-режим **HTTP/CONNECT + SOCKS5 (RFC 1928) + SOCKS4/4a** на одном порту, с поддержкой TLS/non-TLS и server-first соединений, мгновенным отсечением мусорного бинарного трафика и троттленным `WARNING`-логом протокольных аномалий.
+- Добавлена локальная самопроверка `--self-check` (работает без интернета и без прав администратора), встроенная в запуск прокси, `tests/smoke_frozen.py`, pre-release гейт `prepare_release.py` и Linux CI.
+
 ## Установка и обновление
 
 **Windows x64:**

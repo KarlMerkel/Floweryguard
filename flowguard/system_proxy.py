@@ -18,6 +18,7 @@ logger = get_logger("SystemProxy")
 INTERNET_SETTINGS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 INTERNET_OPTION_SETTINGS_CHANGED = 39
 INTERNET_OPTION_REFRESH = 37
+MAX_WININET_PROXY_OVERRIDE_LEN = 2048
 
 
 def refresh_system_proxy_settings() -> None:
@@ -35,8 +36,20 @@ def refresh_system_proxy_settings() -> None:
 
 
 def build_proxy_override(proxy_discord: bool = True, proxy_youtube: bool = True) -> str:
-    """Формирует список исключений ProxyOverride в зависимости от режима."""
-    overrides = []
+    """Формирует список исключений ProxyOverride в зависимости от режима.
+
+    Приватные/loopback адреса (RFC 1918, <local>) всегда идут первыми, а общая длина
+    ограничивается лимитом WinINet (MAX_WININET_PROXY_OVERRIDE_LEN), чтобы Windows
+    никогда не обрезала критические локальные исключения.
+    """
+    overrides = [
+        # Приватные адреса локальных сетей (RFC 1918) и loopback — всегда в начале:
+        "127.0.0.1", "127.*", "localhost", "::1", "<local>",
+        "10.*", "192.168.*",
+        "172.16.*", "172.17.*", "172.18.*", "172.19.*", "172.20.*", "172.21.*",
+        "172.22.*", "172.23.*", "172.24.*", "172.25.*", "172.26.*", "172.27.*",
+        "172.28.*", "172.29.*", "172.30.*", "172.31.*",
+    ]
 
     # Если Discord НЕ проксируется через Flowery, исключаем его (отдаем в zapret)
     if not proxy_discord:
@@ -103,15 +116,18 @@ def build_proxy_override(proxy_discord: bool = True, proxy_youtube: bool = True)
         "149.154.*", "91.108.*"
     ])
 
-    # Приватные адреса локальных сетей (RFC 1918) и loopback:
-    overrides.extend([
-        "127.0.0.1", "127.*", "localhost", "::1", "<local>",
-        "10.*", "192.168.*",
-        "172.16.*", "172.17.*", "172.18.*", "172.19.*", "172.20.*", "172.21.*",
-        "172.22.*", "172.23.*", "172.24.*", "172.25.*", "172.26.*", "172.27.*",
-        "172.28.*", "172.29.*", "172.30.*", "172.31.*"
-    ])
-    return ";".join(overrides)
+    deduped = list(dict.fromkeys(entry.strip() for entry in overrides if entry and entry.strip()))
+    joined = ";".join(deduped)
+    if len(joined) > MAX_WININET_PROXY_OVERRIDE_LEN:
+        original_len = len(joined)
+        while deduped and len(";".join(deduped)) > MAX_WININET_PROXY_OVERRIDE_LEN:
+            deduped.pop()
+        joined = ";".join(deduped)
+        logger.warning(
+            "ProxyOverride превысил лимит WinINet (%d > %d симв.); усечён с конца до %d симв. (%d записей)",
+            original_len, MAX_WININET_PROXY_OVERRIDE_LEN, len(joined), len(deduped),
+        )
+    return joined
 
 
 class SystemProxyManager:
@@ -200,6 +216,17 @@ class SystemProxyManager:
         logger.warning(f"Обнаружен зависший системный прокси: {server}")
         return True
 
+    def registry_proxy_server(self) -> str:
+        """Форматирует ProxyServer для реестра WinINet с явными схемами http/https.
+
+        Без префиксов (голый host:port) WinINet применяет адрес ко всем протоколам,
+        включая SOCKS, из-за чего Java/игры шлют SOCKS5 на HTTP-порт Flowery.
+        """
+        addr = (self.proxy_address or "").strip()
+        if "=" in addr:
+            return addr
+        return f"http={addr};https={addr}"
+
     def enable(self) -> bool:
         """Включает системный прокси и перенаправляет трафик."""
         if sys.platform != "win32":
@@ -227,14 +254,15 @@ class SystemProxyManager:
                     self.original_server = cur_server
                     self.original_override = cur_override
 
+            proxy_server_value = self.registry_proxy_server()
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, winreg.KEY_SET_VALUE) as key:
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, self.proxy_address)
+                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_server_value)
                 winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, self.proxy_override)
 
             refresh_system_proxy_settings()
             self._is_active = True
-            logger.info(f"Системный прокси Windows включен: {self.proxy_address}")
+            logger.info(f"Системный прокси Windows включен: {proxy_server_value}")
             return True
         except Exception as e:
             logger.error(f"Ошибка включения системного прокси: {e}")
@@ -244,8 +272,9 @@ class SystemProxyManager:
     def ensure_active(self) -> bool:
         """Проверяет и восстанавливает активность системного прокси, если Windows или сторонний софт отключили его (например, при выходе из сна/гибернации)."""
         enable, server, override = self.get_current_settings()
-        if enable != 1 or not self._matches_proxy_address(server):
-            logger.info("ensure_active: прокси был отключен внешним событием, повторное включение")
+        expected = self.registry_proxy_server().lower()
+        if enable != 1 or not self._matches_proxy_address(server) or (server or "").strip().lower() != expected:
+            logger.info("ensure_active: прокси был отключен или имел устаревший формат, повторное включение")
             return self.enable()
         # Даже если флаг в реестре стоит, освежаем кэш WinINet после пробуждения
         refresh_system_proxy_settings()

@@ -140,17 +140,36 @@ def verify_build(root, executable):
             raise ValueError('Исходник изменился после сборки: ' + path)
 
 
+def run_release_contract_tests(root):
+    """Запускает обязательные контрактные тесты совместимости перед сборкой релиза."""
+    modules = [
+        'tests.test_client_compatibility_contract',
+        'tests.test_socks_and_system_proxy',
+        'tests.test_route_policy_contract',
+        'tests.test_explicit_routing_options',
+        'tests.test_winws2_scope',
+        'tests.test_stall_window_fix',
+    ]
+    import sys
+    result = subprocess.run([sys.executable, '-m', 'unittest'] + modules, cwd=root)
+    if result.returncode != 0:
+        raise RuntimeError('Контрактные тесты релиза не пройдены (код ' + str(result.returncode) + ')')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, default=Path('dist/Flowery.exe'))
     parser.add_argument('--output', type=Path)
     parser.add_argument('--verify', type=Path, help='Проверить существующий архив')
+    parser.add_argument('--skip-tests', action='store_true', help='Пропустить контрактные тесты перед сборкой')
     args = parser.parse_args()
     if args.verify:
         manifest = verify_bundle(args.verify)
         print('Архив проверен, файлов: ' + str(len(manifest['files'])))
         return 0
     root = Path(__file__).resolve().parent
+    if not args.skip_tests:
+        run_release_contract_tests(root)
     executable = args.exe.resolve()
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
     verify_build(root, executable)

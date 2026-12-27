@@ -333,11 +333,19 @@ class PowerWatchdog:
                     if cfg and getattr(cfg, "auto_system_proxy", True):
                         if hasattr(self.app, "proxy_mgr") and self.app.proxy_mgr:
                             en, srv, _ = self.app.proxy_mgr.get_current_settings()
-                            target_srv = f"{p_host}:{p_port}"
-                            if en != 1 or target_srv not in (srv or ""):
+                            expected_srv = (
+                                self.app.proxy_mgr.registry_proxy_server()
+                                if hasattr(self.app.proxy_mgr, "registry_proxy_server")
+                                else f"{p_host}:{p_port}"
+                            )
+                            if hasattr(self.app.proxy_mgr, "registry_proxy_server"):
+                                mismatch = en != 1 or (srv or "").strip().lower() != expected_srv.lower()
+                            else:
+                                mismatch = en != 1 or not self.app.proxy_mgr._matches_proxy_address(srv)
+                            if mismatch:
                                 logger.warning(
                                     f"[PowerWatchdog] Системный прокси Windows был изменен сторонним ПО! "
-                                    f"(Реестр: ProxyEnable={en}, ProxyServer='{srv}'; ожидалось: ProxyEnable=1, ProxyServer='{target_srv}') "
+                                    f"(Реестр: ProxyEnable={en}, ProxyServer='{srv}'; ожидалось: ProxyEnable=1, ProxyServer='{expected_srv}') "
                                     f"Восстановление..."
                                 )
                                 with self._operation_lock:

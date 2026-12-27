@@ -1542,6 +1542,61 @@ class FloweryApp:
             )
         print()
 
+    def run_self_check(self) -> int:
+        """Локальная самопроверка формата системного прокси и mixed-порта HTTP/SOCKS5 без интернета."""
+        errors: List[str] = []
+
+        # 1. Контракт ProxyServer для WinINet
+        srv_value = self.proxy_mgr.registry_proxy_server()
+        srv_lower = srv_value.lower()
+        if "http=" not in srv_lower or "https=" not in srv_lower:
+            errors.append(f"ProxyServer не содержит явных схем http=/https=: '{srv_value}'")
+        if "socks=" in srv_lower or "ftp=" in srv_lower:
+            errors.append(f"ProxyServer не должен перехватывать socks=/ftp=: '{srv_value}'")
+
+        # 2. Контракт ProxyOverride (длина, порядок локальных исключений)
+        for p_disc, p_yt in ((True, True), (False, False)):
+            override = build_proxy_override(proxy_discord=p_disc, proxy_youtube=p_yt)
+            if len(override) > 2048:
+                errors.append(f"ProxyOverride({p_disc},{p_yt}) превышает лимит WinINet 2048: {len(override)}")
+            parts = override.split(";")
+            for required in ("<local>", "localhost", "127.*"):
+                if required not in parts:
+                    errors.append(f"ProxyOverride({p_disc},{p_yt}) не содержит '{required}'")
+            if "<local>" in override and override.index("<local>") >= 200:
+                errors.append(f"ProxyOverride({p_disc},{p_yt}): '<local>' слишком далеко (позиция {override.index('<local>')})")
+
+        # 3. Локальный прокси на временном порту (не трогает рабочий :8118 и реестр Windows)
+        probe_cfg = Config(config_path="__self_check_ephemeral__.ini")
+        probe_cfg._overrides.update({
+            "host": "127.0.0.1",
+            "port": 0,
+            "timeout": 2,
+            "auto_strategy": False,
+        })
+        probe_proxy = DPIBypassProxy(probe_cfg)
+        try:
+            probe_proxy.start()
+            ok, proxy_errors = probe_proxy.run_local_self_check()
+            if not ok:
+                errors.extend(proxy_errors)
+        except Exception as exc:
+            errors.append(f"Ошибка запуска временного прокси для self-check: {exc}")
+        finally:
+            try:
+                probe_proxy.stop()
+            except Exception:
+                pass
+
+        if errors:
+            print("\033[91m[!] Самопроверка Flowery НЕ пройдена:\033[0m")
+            for err in errors:
+                print(f"    - {err}")
+            return 1
+
+        print(f"\033[92m[+] Самопроверка Flowery пройдена (ProxyServer='{srv_value}', ProxyOverride OK, mixed HTTP/SOCKS5 OK).\033[0m")
+        return 0
+
     def cleanup(self, force: bool = False) -> bool:
         """Останавливает фоновые задачи до отката; неудачный откат можно повторить."""
         with self._cleanup_lock:
@@ -1818,6 +1873,15 @@ class FloweryApp:
         # 5. Запуск прокси сервера
         self.proxy_server.start()
         logger.info("[Main] DPIBypassProxy запущен на %s:%s", self.config.proxy_host, self.config.proxy_port)
+        if hasattr(self.proxy_server, "run_local_self_check"):
+            try:
+                sc_ok, sc_errors = self.proxy_server.run_local_self_check()
+                if sc_ok:
+                    logger.info("[SelfCheck] Локальный прокси прошёл проверку HTTP/SOCKS5")
+                else:
+                    logger.warning("[SelfCheck] Проблемы локального прокси: %s", "; ".join(sc_errors))
+            except Exception as sc_exc:
+                logger.warning("[SelfCheck] Ошибка локальной самопроверки: %s", sc_exc)
 
         # 5.1. Встроенный Telegram WebSocket-прокси (аналог Flowseal/tg-ws-proxy)
         if getattr(self.config, "tg_ws_enabled", True) and getattr(self, "tg_ws_proxy", None) is not None:
@@ -1900,6 +1964,7 @@ def main():
     parser.add_argument("--tray", "--background", dest="background", action="store_true", help="Фоновый режим работы (свернуть в трей)")
     parser.add_argument("--profile", type=str, default=None, help="Выбрать профиль сети (tethering, home_wifi, strict_whitelist, clean_gaming)")
     parser.add_argument("--status", action="store_true", help="Показать текущий статус сетевых параметров")
+    parser.add_argument("--self-check", action="store_true", help="Локальная самопроверка формата прокси Windows и mixed-порта HTTP/SOCKS без интернета")
     parser.add_argument("--test", action="store_true", help="Проверить доступность заблокированных сайтов")
     parser.add_argument("--test-voice", action="store_true", help="Диагностика транспорта Discord Voice уровня 1 (Gateway WS Hello, media TLS, STUN UDP)")
     parser.add_argument("--test-tg-ws", action="store_true", help="Проверка встроенного Telegram WebSocket-прокси (kws2/kws4 /apiws)")
@@ -1915,11 +1980,11 @@ def main():
     args, _ = parser.parse_known_args()
 
     # СТРОГАЯ ПРОВЕРКА ПРАВ АДМИНИСТРАТОРА (для меню, служб и TTL; для сброса/статуса/тестов не требуется)
-    if not (args.status or args.detect or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.calibrate or args.clean):
+    if not (args.status or args.self_check or args.detect or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.calibrate or args.clean):
         check_admin_or_elevate(auto_elevate=True)
 
     # Одиночный экземпляр: предотвращаем конфликт портов и драйвера WinDivert
-    if not (args.clean or args.status or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.detect or args.fix_ttl or args.calibrate or args.synthesize):
+    if not (args.clean or args.status or args.self_check or args.test or args.test_voice or args.test_tg_ws or args.open_tg_proxy or args.detect or args.fix_ttl or args.calibrate or args.synthesize):
         if not acquire_single_instance_mutex():
             print("[*] Flowery уже запущен — проверьте иконку в системном трее.")
             if sys.stdin and sys.stdin.isatty():
@@ -2003,6 +2068,8 @@ def main():
         app.run_calibration(mode=cal_mode, interactive=False)
     elif args.status:
         app.run_status()
+    elif args.self_check:
+        sys.exit(app.run_self_check())
     elif args.detect:
         app.print_banner()
         app.detector.run_full_diagnosis()

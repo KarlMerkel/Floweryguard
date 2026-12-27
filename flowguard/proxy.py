@@ -797,6 +797,92 @@ class DPIBypassProxy:
         self.bytes_tx = 0
         self.bytes_rx = 0
         self.auto_guardian = None
+        self._protocol_anomaly_last_log: Dict[Tuple[str, int], float] = {}
+
+    def _log_protocol_anomaly(self, reason: str, first_byte: int = -1, raw_len: int = 0) -> None:
+        """Логирует протокольные аномалии клиентов с троттлингом 60 с на (reason, first_byte)."""
+        key = (reason, first_byte)
+        now = time.monotonic()
+        with self._lock:
+            last = self._protocol_anomaly_last_log.get(key)
+            if last is not None and now - last < 60.0:
+                return
+            self._protocol_anomaly_last_log[key] = now
+        byte_label = f"0x{first_byte:02x}" if 0 <= first_byte <= 255 else "none"
+        port = self.port
+        if self.server_sock is not None:
+            try:
+                port = self.server_sock.getsockname()[1]
+            except OSError:
+                pass
+        logger.warning(
+            "[Протокол] Неподдерживаемый/неполный запрос клиента "
+            "(причина=%s, первый_байт=%s, байт=%d) — проверьте совместимость клиента с портом %s",
+            reason, byte_label, raw_len, port,
+        )
+
+    def run_local_self_check(self, timeout: float = 1.5) -> Tuple[bool, List[str]]:
+        """Локальная самопроверка mixed-порта HTTP/SOCKS5 без выхода в интернет."""
+        errors: List[str] = []
+        if self.server_sock is None:
+            return False, ["Серверный сокет прокси не открыт"]
+        try:
+            port = self.server_sock.getsockname()[1]
+        except OSError as exc:
+            return False, [f"Не удалось определить порт прокси: {exc}"]
+
+        def _recv_exact(sock: socket.socket, n: int) -> bytes:
+            out = bytearray()
+            while len(out) < n:
+                chunk = sock.recv(n - len(out))
+                if not chunk:
+                    raise EOFError(f"ожидалось {n} Б, получено {len(out)} Б")
+                out.extend(chunk)
+            return bytes(out)
+
+        # 1. SOCKS5 no-auth greeting
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+                s.settimeout(timeout)
+                s.sendall(b"\x05\x01\x00")
+                reply = _recv_exact(s, 2)
+                if reply != b"\x05\x00":
+                    errors.append(f"SOCKS5 greeting: ожидалось b'\\x05\\x00', получено {reply!r}")
+        except Exception as exc:
+            errors.append(f"SOCKS5 greeting: {exc}")
+
+        # 2. Быстрое отсечение бинарного префикса (< 1.0 с)
+        try:
+            drop_timeout = min(timeout, 1.0)
+            t0 = time.monotonic()
+            with socket.create_connection(("127.0.0.1", port), timeout=drop_timeout) as s:
+                s.settimeout(drop_timeout)
+                s.sendall(b"\x16\x03\x01\x00\x05probe")
+                data = s.recv(64)
+                elapsed = time.monotonic() - t0
+                if data:
+                    errors.append(f"binary prefix drop: ожидался EOF, получено {data!r}")
+                elif elapsed > drop_timeout:
+                    errors.append(f"binary prefix drop: слишком долго ({elapsed:.2f} с)")
+        except Exception as exc:
+            errors.append(f"binary prefix drop: {exc}")
+
+        # 3. SOCKS5 отказ на неподдерживаемую команду (CMD=0x03)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+                s.settimeout(timeout)
+                s.sendall(b"\x05\x01\x00")
+                if _recv_exact(s, 2) != b"\x05\x00":
+                    errors.append("SOCKS5 CMD=0x03: ошибка greeting")
+                else:
+                    s.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x04\xd2")
+                    reply = _recv_exact(s, 10)
+                    if reply[:2] != b"\x05\x07":
+                        errors.append(f"SOCKS5 CMD=0x03: ожидалось b'\\x05\\x07', получено {reply[:2]!r}")
+        except Exception as exc:
+            errors.append(f"SOCKS5 CMD=0x03: {exc}")
+
+        return (len(errors) == 0, errors)
 
     def _notify_guardian(
         self,
@@ -986,10 +1072,30 @@ class DPIBypassProxy:
             except Exception:
                 pass
 
+            # Читаем первый чанк, чтобы определить протокол (SOCKS5 / SOCKS4 / HTTP)
+            first_chunk = client_sock.recv(4096)
+            if not first_chunk:
+                return
+
+            first_byte = first_chunk[0]
+            if first_byte == 0x05:
+                target_sock = self._handle_socks5(client_sock, first_chunk)
+                return
+            if first_byte == 0x04:
+                target_sock = self._handle_socks4(client_sock, first_chunk)
+                return
+            if not (65 <= first_byte <= 90 or 97 <= first_byte <= 122):
+                self._log_protocol_anomaly("unexpected_binary_prefix", first_byte, len(first_chunk))
+                return
+
             # Читаем HTTP/CONNECT заголовки целиком
-            raw_req = b""
+            raw_req = first_chunk
             while b"\r\n\r\n" not in raw_req and b"\n\n" not in raw_req and len(raw_req) < 65536:
-                chunk = client_sock.recv(4096)
+                try:
+                    chunk = client_sock.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    self._log_protocol_anomaly("http_header_timeout", first_byte, len(raw_req))
+                    return
                 if not chunk:
                     break
                 raw_req += chunk
@@ -1094,6 +1200,196 @@ class DPIBypassProxy:
             _safe_close_socket(client_sock)
             if target_sock:
                 _safe_close_socket(target_sock)
+
+    @staticmethod
+    def _recv_exact_buffered(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+        """Считывает ровно n байт из буфера buf, дочитывая недостающее из сокета."""
+        while len(buf) < n:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("Неожиданное закрытие SOCKS-соединения")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    @staticmethod
+    def _recv_until_null_buffered(sock: socket.socket, buf: bytearray, max_len: int = 512) -> bytes:
+        """Считывает нуль-терминированную строку из buf/sock (для SOCKS4/4a)."""
+        while True:
+            idx = buf.find(b"\x00")
+            if idx != -1:
+                out = bytes(buf[:idx])
+                del buf[:idx + 1]
+                return out
+            if len(buf) >= max_len:
+                raise ValueError("SOCKS4 поле превышает допустимую длину")
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("Неожиданное закрытие SOCKS4-соединения")
+            buf.extend(chunk)
+
+    def _relay_socks_tunnel(
+        self,
+        client_sock: socket.socket,
+        target_sock: socket.socket,
+        target_host: str,
+        target_port: int,
+        route_network: str,
+        leftover: bytes = b"",
+    ) -> Optional[socket.socket]:
+        """Определяет TLS/не-TLS и server-first трафик поверх открытого SOCKS-туннеля."""
+        if leftover:
+            first_packet = leftover
+        else:
+            rlist, _, _ = select.select([client_sock, target_sock], [], [], min(float(self.timeout), 5.0))
+            if (target_sock in rlist and client_sock not in rlist) or not rlist:
+                self._pipe_sockets(
+                    client_sock,
+                    target_sock,
+                    host=target_host,
+                    strategy="direct",
+                    got_initial_response=False,
+                    tls_tunnel=False,
+                    target_port=target_port,
+                    route_network=route_network,
+                    initial_response=b"",
+                )
+                return target_sock
+            first_packet = client_sock.recv(self.buffer_size)
+            if not first_packet:
+                return target_sock
+
+        if first_packet[:1] == b"\x16":
+            first_packet = collect_client_hello(client_sock, first_packet, float(self.timeout))
+            if is_tls_client_hello(first_packet):
+                target_sock, strat_used, effective_host, init_resp = self._handshake_with_fast_fallback(
+                    client_sock, target_sock, target_host, target_port, first_packet
+                )
+                if not target_sock:
+                    return None
+                if init_resp:
+                    client_sock.sendall(init_resp)
+                self._pipe_sockets(
+                    client_sock,
+                    target_sock,
+                    host=effective_host,
+                    strategy=strat_used,
+                    got_initial_response=bool(init_resp),
+                    tls_tunnel=True,
+                    target_port=target_port,
+                    route_network=route_network,
+                    initial_response=init_resp or b"",
+                )
+                return target_sock
+
+        target_sock.sendall(first_packet)
+        self._pipe_sockets(
+            client_sock,
+            target_sock,
+            host=target_host,
+            strategy="direct",
+            got_initial_response=False,
+            tls_tunnel=False,
+            target_port=target_port,
+            route_network=route_network,
+            initial_response=b"",
+        )
+        return target_sock
+
+    def _handle_socks5(self, client_sock: socket.socket, initial_chunk: bytes) -> Optional[socket.socket]:
+        """Обрабатывает клиентское подключение по протоколу SOCKS5 (RFC 1928, TCP CONNECT)."""
+        buf = bytearray(initial_chunk)
+        ver, nmethods = self._recv_exact_buffered(client_sock, buf, 2)
+        if ver != 0x05:
+            return None
+        methods = self._recv_exact_buffered(client_sock, buf, nmethods)
+        if 0x00 not in methods:
+            client_sock.sendall(b"\x05\xff")
+            return None
+        client_sock.sendall(b"\x05\x00")
+
+        req_ver, cmd, _rsv, atyp = self._recv_exact_buffered(client_sock, buf, 4)
+        if req_ver != 0x05:
+            return None
+        if cmd != 0x01:
+            client_sock.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            return None
+
+        if atyp == 0x01:
+            target_host = socket.inet_ntoa(self._recv_exact_buffered(client_sock, buf, 4))
+        elif atyp == 0x03:
+            dlen = self._recv_exact_buffered(client_sock, buf, 1)[0]
+            if dlen == 0:
+                client_sock.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return None
+            raw_host = self._recv_exact_buffered(client_sock, buf, dlen)
+            target_host = raw_host.decode("utf-8", errors="ignore").strip() or raw_host.decode("latin1", errors="ignore")
+        elif atyp == 0x04:
+            target_host = socket.inet_ntop(socket.AF_INET6, self._recv_exact_buffered(client_sock, buf, 16))
+        else:
+            client_sock.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            return None
+
+        target_port = struct.unpack("!H", self._recv_exact_buffered(client_sock, buf, 2))[0]
+        route_network = getattr(getattr(self, "strategy_engine", None), "_current_network", "default")
+        logger.debug("[SOCKS5] %s:%s: разрешение адреса и подключение", target_host, target_port)
+        connect_started = time.monotonic()
+        target_sock = self._connect_with_recovery(target_host, target_port, route_network)
+        logger.debug("[SOCKS5] %s:%s: tcp=%s за %.3f с", target_host, target_port,
+                     "connected" if target_sock else "failed", time.monotonic() - connect_started)
+        if target_sock and getattr(self, "_stopping", False):
+            return target_sock
+        if not target_sock:
+            try:
+                client_sock.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            except Exception:
+                pass
+            return None
+
+        client_sock.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        return self._relay_socks_tunnel(
+            client_sock, target_sock, target_host, target_port, route_network, leftover=bytes(buf)
+        )
+
+    def _handle_socks4(self, client_sock: socket.socket, initial_chunk: bytes) -> Optional[socket.socket]:
+        """Обрабатывает клиентское подключение по протоколу SOCKS4 / SOCKS4a (TCP CONNECT)."""
+        buf = bytearray(initial_chunk)
+        header = self._recv_exact_buffered(client_sock, buf, 8)
+        ver, cmd, target_port = struct.unpack("!BBH", header[:4])
+        ip_bytes = header[4:8]
+        if ver != 0x04:
+            return None
+        _userid = self._recv_until_null_buffered(client_sock, buf)
+        if cmd != 0x01:
+            client_sock.sendall(b"\x00\x5b\x00\x00\x00\x00\x00\x00")
+            return None
+
+        if ip_bytes[:3] == b"\x00\x00\x00" and ip_bytes[3] != 0:
+            raw_host = self._recv_until_null_buffered(client_sock, buf)
+            target_host = raw_host.decode("utf-8", errors="ignore").strip() or raw_host.decode("latin1", errors="ignore")
+        else:
+            target_host = socket.inet_ntoa(ip_bytes)
+
+        route_network = getattr(getattr(self, "strategy_engine", None), "_current_network", "default")
+        logger.debug("[SOCKS4] %s:%s: разрешение адреса и подключение", target_host, target_port)
+        connect_started = time.monotonic()
+        target_sock = self._connect_with_recovery(target_host, target_port, route_network)
+        logger.debug("[SOCKS4] %s:%s: tcp=%s за %.3f с", target_host, target_port,
+                     "connected" if target_sock else "failed", time.monotonic() - connect_started)
+        if target_sock and getattr(self, "_stopping", False):
+            return target_sock
+        if not target_sock:
+            try:
+                client_sock.sendall(b"\x00\x5b\x00\x00\x00\x00\x00\x00")
+            except Exception:
+                pass
+            return None
+
+        client_sock.sendall(b"\x00\x5a\x00\x00\x00\x00\x00\x00")
+        return self._relay_socks_tunnel(
+            client_sock, target_sock, target_host, target_port, route_network, leftover=bytes(buf)
+        )
 
     @staticmethod
     def _strip_proxy_connection_header(raw_req: bytes) -> bytes:

@@ -565,6 +565,169 @@ class AsyncProxyServer:
             outcome = progress.finish(reason, time.monotonic())
             self.route_state.record_transfer_outcome(self.network, host, port, ip, strategy, outcome)
 
+    async def _relay_socks_stream(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        up_reader: asyncio.StreamReader,
+        up_writer: asyncio.StreamWriter,
+        host: str,
+        port: int,
+        ip: str,
+    ) -> Optional[asyncio.StreamWriter]:
+        """Определяет TLS / non-TLS / server-first поток поверх установленного SOCKS-туннеля."""
+        c_task = asyncio.create_task(client_reader.read(16384))
+        s_task = asyncio.create_task(up_reader.read(16384))
+        done, pending = await asyncio.wait(
+            {c_task, s_task},
+            timeout=min(self.idle_timeout, 5.0),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        if not done:
+            await self._relay(client_reader, client_writer, up_reader, up_writer, host, port, ip, "direct")
+            return up_writer
+
+        if s_task in done and c_task not in done:
+            try:
+                s_first = s_task.result()
+            except Exception:
+                return up_writer
+            if not s_first:
+                return up_writer
+            client_writer.write(s_first)
+            await client_writer.drain()
+            await self._relay(
+                client_reader, client_writer, up_reader, up_writer,
+                host, port, ip, "direct", initial_server_bytes=s_first,
+            )
+            return up_writer
+
+        try:
+            first_packet = c_task.result()
+        except Exception:
+            return up_writer
+        if not first_packet:
+            return up_writer
+
+        if first_packet[:1] == b"\x16":
+            try:
+                first_packet = await self._collect_client_hello(client_reader, first_packet, timeout=5.0)
+            except (ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                return up_writer
+            await self._safe_close_writer(up_writer)
+            res = await self._open_tls_tunnel(host, port, first_packet)
+            if res is None:
+                return None
+            tls_ip, strat, tls_reader, tls_writer, first_resp = res
+            client_writer.write(first_resp)
+            await client_writer.drain()
+            await self._relay(
+                client_reader, client_writer, tls_reader, tls_writer,
+                host, port, tls_ip, strat, initial_server_bytes=first_resp,
+            )
+            return tls_writer
+
+        up_writer.write(first_packet)
+        await up_writer.drain()
+        await self._relay(client_reader, client_writer, up_reader, up_writer, host, port, ip, "direct")
+        return up_writer
+
+    async def _handle_socks5(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> Optional[asyncio.StreamWriter]:
+        """Обрабатывает клиентское подключение по SOCKS5 (RFC 1928, TCP CONNECT)."""
+        nmethods = (await asyncio.wait_for(client_reader.readexactly(1), timeout=15.0))[0]
+        methods = await asyncio.wait_for(client_reader.readexactly(nmethods), timeout=15.0)
+        if 0x00 not in methods:
+            client_writer.write(b"\x05\xff")
+            await client_writer.drain()
+            return None
+        client_writer.write(b"\x05\x00")
+        await client_writer.drain()
+
+        req_hdr = await asyncio.wait_for(client_reader.readexactly(4), timeout=15.0)
+        req_ver, cmd, _rsv, atyp = req_hdr
+        if req_ver != 0x05:
+            return None
+        if cmd != 0x01:
+            client_writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            await client_writer.drain()
+            return None
+
+        if atyp == 0x01:
+            host = socket.inet_ntoa(await asyncio.wait_for(client_reader.readexactly(4), timeout=15.0))
+        elif atyp == 0x03:
+            dlen = (await asyncio.wait_for(client_reader.readexactly(1), timeout=15.0))[0]
+            if dlen == 0:
+                client_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                await client_writer.drain()
+                return None
+            raw_host = await asyncio.wait_for(client_reader.readexactly(dlen), timeout=15.0)
+            host = raw_host.decode("utf-8", errors="ignore").strip() or raw_host.decode("latin1", errors="ignore")
+        elif atyp == 0x04:
+            raw_ip = await asyncio.wait_for(client_reader.readexactly(16), timeout=15.0)
+            host = socket.inet_ntop(socket.AF_INET6, raw_ip)
+        else:
+            client_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            await client_writer.drain()
+            return None
+
+        port = int.from_bytes(await asyncio.wait_for(client_reader.readexactly(2), timeout=15.0), "big")
+        loop = asyncio.get_running_loop()
+        candidates = await loop.run_in_executor(None, self._resolve_candidates, host, port)
+        dialed = await self._connect_happy_eyeballs(host, port, candidates)
+        if dialed is None:
+            client_writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            await client_writer.drain()
+            return None
+        ip, up_reader, up_writer = dialed
+        client_writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        await client_writer.drain()
+        return await self._relay_socks_stream(client_reader, client_writer, up_reader, up_writer, host, port, ip)
+
+    async def _handle_socks4(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> Optional[asyncio.StreamWriter]:
+        """Обрабатывает клиентское подключение по SOCKS4 / SOCKS4a (TCP CONNECT)."""
+        header = await asyncio.wait_for(client_reader.readexactly(7), timeout=15.0)
+        cmd = header[0]
+        port = int.from_bytes(header[1:3], "big")
+        ip_bytes = header[3:7]
+        await asyncio.wait_for(client_reader.readuntil(b"\x00"), timeout=15.0)
+        if cmd != 0x01:
+            client_writer.write(b"\x00\x5b\x00\x00\x00\x00\x00\x00")
+            await client_writer.drain()
+            return None
+
+        if ip_bytes[:3] == b"\x00\x00\x00" and ip_bytes[3] != 0:
+            raw_host = (await asyncio.wait_for(client_reader.readuntil(b"\x00"), timeout=15.0))[:-1]
+            host = raw_host.decode("utf-8", errors="ignore").strip() or raw_host.decode("latin1", errors="ignore")
+        else:
+            host = socket.inet_ntoa(ip_bytes)
+
+        loop = asyncio.get_running_loop()
+        candidates = await loop.run_in_executor(None, self._resolve_candidates, host, port)
+        dialed = await self._connect_happy_eyeballs(host, port, candidates)
+        if dialed is None:
+            client_writer.write(b"\x00\x5b\x00\x00\x00\x00\x00\x00")
+            await client_writer.drain()
+            return None
+        ip, up_reader, up_writer = dialed
+        client_writer.write(b"\x00\x5a\x00\x00\x00\x00\x00\x00")
+        await client_writer.drain()
+        return await self._relay_socks_stream(client_reader, client_writer, up_reader, up_writer, host, port, ip)
+
     async def _handle_client(
         self,
         client_reader: asyncio.StreamReader,
@@ -576,7 +739,16 @@ class AsyncProxyServer:
         async with self._sem:
             up_writer: Optional[asyncio.StreamWriter] = None
             try:
-                head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+                first_byte = await asyncio.wait_for(client_reader.readexactly(1), timeout=15.0)
+                if first_byte == b"\x05":
+                    up_writer = await self._handle_socks5(client_reader, client_writer)
+                    return
+                if first_byte == b"\x04":
+                    up_writer = await self._handle_socks4(client_reader, client_writer)
+                    return
+                if not (65 <= first_byte[0] <= 90 or 97 <= first_byte[0] <= 122):
+                    return
+                head = first_byte + await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
                 first_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
                 parts = first_line.split()
                 if len(parts) < 2:
