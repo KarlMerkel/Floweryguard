@@ -96,11 +96,11 @@ class LogWindowTests(unittest.TestCase):
                 patch('subprocess.Popen', return_value=process) as launch:
             self.assertTrue(log_viewer.open_log_window(str(self.path)))
             self.assertTrue(log_viewer.open_log_window(str(self.path)))
-        launch.assert_called_once()
-        args, kwargs = launch.call_args
-        self.assertEqual(args[0][-1], str(self.path))
-        self.assertEqual(kwargs['creationflags'], subprocess.CREATE_NEW_CONSOLE)
-        self.assertFalse(kwargs.get('shell', False))
+            launch.assert_called_once()
+            args, kwargs = launch.call_args
+            self.assertEqual(args[0][-1], str(self.path))
+            self.assertEqual(kwargs['creationflags'], subprocess.CREATE_NEW_CONSOLE)
+            self.assertFalse(kwargs.get('shell', False))
 
     def test_frozen_command_does_not_start_normal_application(self):
         with patch.object(log_viewer, '_window_process', None), \
