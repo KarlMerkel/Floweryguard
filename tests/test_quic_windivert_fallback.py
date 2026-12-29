@@ -71,6 +71,7 @@ class QuicWindivertFallbackTests(unittest.TestCase):
             self.assertNotIn("--filter-udp=443", args)
             self.assertFalse(any(a.endswith("windivert_part.quic_initial_ietf.txt") for a in args))
 
+    @unittest.skipUnless(sys.platform == "win32", "winws2 WinDivert profile is Windows-only")
     def test_apply_profile_updates_block_quic_windivert_and_restarts_only_on_change(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             pe = self._make_engine(tmpdir, block_quic_windivert=False)

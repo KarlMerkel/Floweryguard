@@ -68,6 +68,7 @@ class LogWindowTests(unittest.TestCase):
         previous.poll.return_value = 0
         with patch.object(log_viewer, '_window_process', previous), \
                 patch.object(log_viewer.sys, 'platform', 'win32'), \
+                patch.object(subprocess, 'CREATE_NEW_CONSOLE', 0x10, create=True), \
                 patch('subprocess.Popen') as launch:
             self.assertTrue(log_viewer.open_log_window(str(self.path)))
         launch.assert_called_once()
@@ -91,6 +92,7 @@ class LogWindowTests(unittest.TestCase):
         with patch.object(log_viewer, '_window_process', None), \
                 patch.object(log_viewer.sys, 'platform', 'win32'), \
                 patch.object(log_viewer.sys, 'frozen', False, create=True), \
+                patch.object(subprocess, 'CREATE_NEW_CONSOLE', 0x10, create=True), \
                 patch('subprocess.Popen', return_value=process) as launch:
             self.assertTrue(log_viewer.open_log_window(str(self.path)))
             self.assertTrue(log_viewer.open_log_window(str(self.path)))
@@ -104,6 +106,7 @@ class LogWindowTests(unittest.TestCase):
         with patch.object(log_viewer, '_window_process', None), \
                 patch.object(log_viewer.sys, 'platform', 'win32'), \
                 patch.object(log_viewer.sys, 'frozen', True, create=True), \
+                patch.object(subprocess, 'CREATE_NEW_CONSOLE', 0x10, create=True), \
                 patch('subprocess.Popen') as launch:
             log_viewer.open_log_window(str(self.path))
         self.assertEqual(launch.call_args.args[0], [sys.executable, '--log-window', str(self.path)])
@@ -122,6 +125,7 @@ class LogWindowTests(unittest.TestCase):
     def test_start_failure_is_returned_to_menu(self):
         with patch.object(log_viewer, '_window_process', None), \
                 patch.object(log_viewer.sys, 'platform', 'win32'), \
+                patch.object(subprocess, 'CREATE_NEW_CONSOLE', 0x10, create=True), \
                 patch('subprocess.Popen', side_effect=OSError('blocked')):
             self.assertFalse(log_viewer.open_log_window(str(self.path)))
 
