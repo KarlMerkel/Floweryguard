@@ -260,7 +260,7 @@ class QUICBlocker:
                 if res.returncode == 0:
                     success_count += 1
                 else:
-                    err_str = _decode_netsh_output(res.stderr).strip()
+                    err_str = _decode_netsh_output(res.stderr).strip() or _decode_netsh_output(res.stdout).strip()
                     logger.warning(f"Не удалось добавить правило QUIC для {b_key}: {err_str}")
 
             if success_count > 0:

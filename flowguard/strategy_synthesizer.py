@@ -27,6 +27,8 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from flowguard.http_handler import is_acceptable_http_probe_status, parse_http_status_code
+
 ALLOWED_KINDS = ("fake_multidisorder", "multisplit", "multidisorder", "hostfakesplit")
 
 
@@ -145,6 +147,7 @@ def get_canonical_circular_genes(
         StrategyGene(kind="multisplit", pos="1,sniext+1,midsld", seqovl=max(0, int(split_seqovl)), seqovl_pattern=blob),
         StrategyGene(kind="hostfakesplit", pos="midsld", fooling=tcp_fool_str, repeats=hostfake_rep),
         StrategyGene(kind="multisplit", pos="1,midsld", seqovl=681, seqovl_pattern=blob),
+        StrategyGene(kind="hostfakesplit", pos="midsld", fooling="tcp_ts", repeats=hostfake_rep),
     )
 
 
@@ -159,6 +162,7 @@ class ProbeOutcome:
     ttfb_ms: float = 0.0
     stall_16k: bool = False
     error: str = ""
+    http_status: int = 0
 
 
 def score_probe_result(outcome: ProbeOutcome) -> float:
@@ -699,7 +703,7 @@ class StrategySynthesizer:
         )
 
 
-def _probe_tls_full(
+def _probe_http_full(
     host: str,
     ip: str,
     path: str = "/",
@@ -707,10 +711,11 @@ def _probe_tls_full(
     read_limit: int = 65536,
     read_timeout: float = 3.5,
 ) -> ProbeOutcome:
-    """Быстрая проверка TLS (короткий timeout) и полной передачи до 64 КБ (отдельный read_timeout)."""
+    """Быстрая проверка HTTPS/HTTP: TLS handshake, статус HTTP и передача до 64 КБ."""
     t0 = time.perf_counter()
     s = None
     ss = None
+    head_buf = bytearray()
     try:
         s = socket.create_connection((ip, 443), timeout=timeout)
         s.settimeout(timeout)
@@ -718,7 +723,7 @@ def _probe_tls_full(
         s = None
         req = (
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
-            f"User-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+            f"User-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         ).encode("ascii", errors="ignore")
         ss.sendall(req)
         # После успешного TLS даём отдельный бюджет на приём тела, исключая ложный stall_16k.
@@ -729,15 +734,23 @@ def _probe_tls_full(
             try:
                 chunk = ss.recv(16384)
             except socket.timeout:
+                http_status = parse_http_status_code(bytes(head_buf))
                 if 10240 <= total <= 26624:
-                    return ProbeOutcome(host, ip, False, total, ttfb, stall_16k=True, error="stall_16k")
-                return ProbeOutcome(host, ip, False, total, ttfb, error=f"rt_{total}")
+                    return ProbeOutcome(host, ip, False, total, ttfb, stall_16k=True, error="stall_16k", http_status=http_status)
+                return ProbeOutcome(host, ip, False, total, ttfb, error=f"rt_{total}", http_status=http_status)
             if not chunk:
                 break
             if ttfb == 0.0:
                 ttfb = (time.perf_counter() - t0) * 1000.0
+            if len(head_buf) < 256:
+                head_buf.extend(chunk[:256 - len(head_buf)])
             total += len(chunk)
-        return ProbeOutcome(host, ip, total > 0, total, ttfb)
+        http_status = parse_http_status_code(bytes(head_buf))
+        if http_status <= 0:
+            return ProbeOutcome(host, ip, False, total, ttfb, error="invalid_http", http_status=0)
+        if not is_acceptable_http_probe_status(host, http_status):
+            return ProbeOutcome(host, ip, False, total, ttfb, error=f"http_{http_status}", http_status=http_status)
+        return ProbeOutcome(host, ip, True, total, ttfb, http_status=http_status)
     except Exception as exc:
         return ProbeOutcome(host, ip, False, 0, (time.perf_counter() - t0) * 1000.0, error=type(exc).__name__)
     finally:
@@ -747,6 +760,9 @@ def _probe_tls_full(
                     obj.close()
                 except OSError:
                     pass
+
+
+_probe_tls_full = _probe_http_full
 
 
 def run_live_winws2_synthesis(
@@ -781,7 +797,7 @@ def run_live_winws2_synthesis(
             f"--lua-init=@{os.path.join(lua_dir, 'zapret-antidpi.lua')}",
             f"--lua-init=@{os.path.join(lua_dir, 'zapret-auto.lua')}",
             f"--blob=flowery_tls:@{tls_blob}",
-            "--filter-tcp=443", "--out-range=-s34228", "--in-range=-s4096",
+            "--filter-tcp=443", "--out-range=-s34228", "--in-range=-s16384",
             "--payload=tls_client_hello",
         ] + gene.to_lua_args()
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -801,14 +817,14 @@ def run_live_winws2_synthesis(
             slot_timeout = timeout if gene == pool[0] else max(timeout, 2.8)
             workers = max(1, min(max_workers, len(subset)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                first_pass = list(ex.map(lambda t: _probe_tls_full(t.host, t.ip, t.path, slot_timeout), subset))
+                first_pass = list(ex.map(lambda t: _probe_http_full(t.host, t.ip, t.path, slot_timeout), subset))
                 if not confirm_primary or gene != pool[0]:
                     return first_pass
                 passed_idx = [i for i, o in enumerate(first_pass) if o.ok and not o.stall_16k]
                 if not passed_idx:
                     return first_pass
                 second_pass = list(
-                    ex.map(lambda i: _probe_tls_full(subset[i].host, subset[i].ip, subset[i].path, slot_timeout), passed_idx)
+                    ex.map(lambda i: _probe_http_full(subset[i].host, subset[i].ip, subset[i].path, slot_timeout), passed_idx)
                 )
             merged = list(first_pass)
             for idx, second_out in zip(passed_idx, second_pass):
@@ -830,8 +846,33 @@ def run_live_winws2_synthesis(
     if memory_path:
         mem.save()
     if seeds_lua_path:
-        mem.write_lua_seeds(seeds_lua_path, network=network)
+        default_slot = compute_default_strategy(report.subnet_assignments)
+        mem.write_lua_seeds(seeds_lua_path, network=network, default_strategy=default_slot)
     return report
+
+
+def compute_default_strategy(
+    subnet_assignments: Dict[str, int],
+    fake_slots: Tuple[int, ...] = (1, 5, 7),
+    preferred_non_fake: Tuple[int, ...] = (2, 3, 6, 4),
+) -> Optional[int]:
+    """Выбирает глобальный базовый слот для новых /24, если большинство подсетей ушло с fake."""
+    fake_set = set(fake_slots)
+    non_fake_counts: Dict[int, int] = {}
+    fake_count = 0
+    for slot in subnet_assignments.values():
+        s_int = int(slot)
+        if s_int in fake_set:
+            fake_count += 1
+        elif s_int in preferred_non_fake:
+            non_fake_counts[s_int] = non_fake_counts.get(s_int, 0) + 1
+    non_fake_total = sum(non_fake_counts.values())
+    if non_fake_total >= 2 and non_fake_total > fake_count:
+        return sorted(
+            non_fake_counts.items(),
+            key=lambda kv: (-kv[1], preferred_non_fake.index(kv[0])),
+        )[0][0]
+    return None
 
 
 __all__ = [
@@ -842,6 +883,7 @@ __all__ = [
     "SubnetStrategyMemory",
     "SynthesisReport",
     "TargetSpec",
+    "compute_default_strategy",
     "generate_candidate_pool",
     "get_canonical_circular_genes",
     "ip_to_subnet_prefix",

@@ -56,6 +56,9 @@ class PowerWatchdog:
         self.recoveries_count = 0
         self._voice_restart_attempts = 0
         self._max_voice_restarts = 2
+        self._voice_uptime_reset_sec = 600.0
+        self._last_voice_stable_mono = time.monotonic()
+        self._warned_unmanaged_voice = False
 
     def start(self) -> None:
         """Запускает фоновый сторожевой поток мониторинга питания и сетевого стека."""
@@ -287,78 +290,111 @@ class PowerWatchdog:
             if not self.is_running:
                 break
 
-            now_wall = time.time()
-            now_mono = time.monotonic()
+            try:
+                now_wall = time.time()
+                now_mono = time.monotonic()
 
-            dt_wall = now_wall - self._last_wall_time
-            dt_mono = now_mono - self._last_mono_time
+                dt_wall = now_wall - self._last_wall_time
+                dt_mono = now_mono - self._last_mono_time
 
-            self._last_wall_time = now_wall
-            self._last_mono_time = now_mono
+                self._last_wall_time = now_wall
+                self._last_mono_time = now_mono
 
-            # Проверка 1: Скачок времени (Time Jump Detection).
-            # Если ПК уходил в сон / гибернацию, интервал между итерациями значительно превышает check_interval
-            expected_interval = self.check_interval
-            time_drift = dt_wall - expected_interval
+                # Проверка 1: Скачок времени (Time Jump Detection).
+                # Если ПК уходил в сон / гибернацию, интервал между итерациями значительно превышает check_interval
+                expected_interval = self.check_interval
+                time_drift = dt_wall - expected_interval
 
-            if time_drift >= self.time_jump_threshold or abs(dt_wall - dt_mono) >= self.time_jump_threshold:
-                logger.info(
-                    f"[PowerWatchdog] Зафиксирован скачок времени: dt_wall={dt_wall:.2f}с, "
-                    f"dt_mono={dt_mono:.2f}с (ожидалось ~{expected_interval:.1f}с) -> Компьютер выходил из сна/гибернации!"
-                )
-                self.trigger_recovery(reason=f"Time Jump Detected (dt={dt_wall:.1f}s)")
-                continue
+                if time_drift >= self.time_jump_threshold or abs(dt_wall - dt_mono) >= self.time_jump_threshold:
+                    logger.info(
+                        f"[PowerWatchdog] Зафиксирован скачок времени: dt_wall={dt_wall:.2f}с, "
+                        f"dt_mono={dt_mono:.2f}с (ожидалось ~{expected_interval:.1f}с) -> Компьютер выходил из сна/гибернации!"
+                    )
+                    self.trigger_recovery(reason=f"Time Jump Detected (dt={dt_wall:.1f}s)")
+                    continue
 
-            # Проверка 2: Периодический Healthcheck активных служб (каждые ~6 секунд)
-            health_check_counter += 1
-            if health_check_counter >= 4:
-                health_check_counter = 0
+                # Проверка 2: Периодический Healthcheck активных служб (каждые ~6 секунд)
+                health_check_counter += 1
+                if health_check_counter >= 4:
+                    health_check_counter = 0
 
-                if getattr(self.app, "_is_active", False):
-                    # Защита от ложных срабатываний в первые 15 секунд холодного запуска приложения
-                    if time.time() - self._start_time < 15.0:
-                        continue
+                    if getattr(self.app, "_is_active", False):
+                        # Защита от ложных срабатываний в первые 15 секунд холодного запуска приложения
+                        if time.time() - self._start_time < 15.0:
+                            continue
 
-                    # Проверяем, жив ли порт прокси
-                    cfg = getattr(self.app, "config", None)
-                    p_host = getattr(cfg, "proxy_host", "127.0.0.1") if cfg else "127.0.0.1"
-                    p_port = getattr(cfg, "proxy_port", 8118) if cfg else 8118
+                        # Проверяем, жив ли порт прокси
+                        cfg = getattr(self.app, "config", None)
+                        p_host = getattr(cfg, "proxy_host", "127.0.0.1") if cfg else "127.0.0.1"
+                        p_port = getattr(cfg, "proxy_port", 8118) if cfg else 8118
 
-                    if not self._is_proxy_socket_alive(p_host, p_port):
-                        logger.warning(f"[PowerWatchdog] Сокет прокси {p_host}:{p_port} не отвечает! Перезапуск...")
-                        self.trigger_recovery(reason="Proxy Socket Dead")
-                        continue
+                        if not self._is_proxy_socket_alive(p_host, p_port):
+                            logger.warning(f"[PowerWatchdog] Сокет прокси {p_host}:{p_port} не отвечает! Перезапуск...")
+                            self.trigger_recovery(reason="Proxy Socket Dead")
+                            continue
 
-                    # Проверяем системный прокси Windows в реестре
-                    if cfg and getattr(cfg, "auto_system_proxy", True):
-                        if hasattr(self.app, "proxy_mgr") and self.app.proxy_mgr:
-                            en, srv, _ = self.app.proxy_mgr.get_current_settings()
-                            expected_srv = (
-                                self.app.proxy_mgr.registry_proxy_server()
-                                if hasattr(self.app.proxy_mgr, "registry_proxy_server")
-                                else f"{p_host}:{p_port}"
-                            )
-                            if hasattr(self.app.proxy_mgr, "registry_proxy_server"):
-                                mismatch = en != 1 or (srv or "").strip().lower() != expected_srv.lower()
-                            else:
-                                mismatch = en != 1 or not self.app.proxy_mgr._matches_proxy_address(srv)
-                            if mismatch:
-                                logger.warning(
-                                    f"[PowerWatchdog] Системный прокси Windows был изменен сторонним ПО! "
-                                    f"(Реестр: ProxyEnable={en}, ProxyServer='{srv}'; ожидалось: ProxyEnable=1, ProxyServer='{expected_srv}') "
-                                    f"Восстановление..."
+                        # Проверяем системный прокси Windows в реестре
+                        if cfg and getattr(cfg, "auto_system_proxy", True):
+                            if hasattr(self.app, "proxy_mgr") and self.app.proxy_mgr:
+                                en, srv, _ = self.app.proxy_mgr.get_current_settings()
+                                expected_srv = (
+                                    self.app.proxy_mgr.registry_proxy_server()
+                                    if hasattr(self.app.proxy_mgr, "registry_proxy_server")
+                                    else f"{p_host}:{p_port}"
                                 )
-                                with self._operation_lock:
-                                    if not self._stop_event.is_set() and self.app._is_active:
-                                        self.app.proxy_mgr.ensure_active()
+                                if hasattr(self.app.proxy_mgr, "registry_proxy_server"):
+                                    mismatch = en != 1 or (srv or "").strip().lower() != expected_srv.lower()
+                                else:
+                                    mismatch = en != 1 or not self.app.proxy_mgr._matches_proxy_address(srv)
+                                if mismatch:
+                                    logger.warning(
+                                        f"[PowerWatchdog] Системный прокси Windows был изменен сторонним ПО! "
+                                        f"(Реестр: ProxyEnable={en}, ProxyServer='{srv}'; ожидалось: ProxyEnable=1, ProxyServer='{expected_srv}') "
+                                        f"Восстановление..."
+                                    )
+                                    with self._operation_lock:
+                                        if not self._stop_event.is_set() and self.app._is_active:
+                                            self.app.proxy_mgr.ensure_active()
 
-                    # Контроль падения управляемого winws2/winws с мягкой деградацией в режим proxy
-                    if cfg and getattr(cfg, "discord_voice_udp", True):
-                        vh = getattr(self.app, "packet_engine", None) or getattr(self.app, "voice_helper", None)
-                        if (vh is not None and getattr(vh, "managed_by_us", False)
-                                and getattr(vh, "process", None) is not None
-                                and vh.process.poll() is not None):
-                            self._handle_voice_helper_crash(vh)
+                        # Контроль падения управляемого winws2/winws с мягкой деградацией в режим proxy
+                        if cfg and getattr(cfg, "discord_voice_udp", True):
+                            vh = getattr(self.app, "packet_engine", None) or getattr(self.app, "voice_helper", None)
+                            if vh is None or getattr(vh, "_reloading", False):
+                                continue
+                            managed = bool(getattr(vh, "managed_by_us", False))
+                            proc = getattr(vh, "process", None)
+                            if managed and proc is not None:
+                                if proc.poll() is not None:
+                                    self._handle_voice_helper_crash(vh)
+                                else:
+                                    self._warned_unmanaged_voice = False
+                                    if (
+                                        self._voice_restart_attempts > 0
+                                        and (now_mono - self._last_voice_stable_mono) >= self._voice_uptime_reset_sec
+                                    ):
+                                        logger.info(
+                                            "[PowerWatchdog] WinDivert стабилен %.0f с — сброс счётчика перезапусков",
+                                            now_mono - self._last_voice_stable_mono,
+                                        )
+                                        self._voice_restart_attempts = 0
+                            elif (
+                                not managed
+                                and str(getattr(vh, "mode", "proxy")).lower() in ("packet", "hybrid")
+                                and not self._warned_unmanaged_voice
+                            ):
+                                try:
+                                    alive = bool(vh.is_running())
+                                except Exception:
+                                    alive = False
+                                if not alive:
+                                    self._warned_unmanaged_voice = True
+                                    logger.warning(
+                                        "[PowerWatchdog] PacketEngine не запущен и managed_by_us=False при режиме '%s' — "
+                                        "проверьте журнал перезапуска winws2",
+                                        getattr(vh, "mode", "unknown"),
+                                    )
+            except Exception as exc:
+                logger.exception("[PowerWatchdog] Исключение в цикле мониторинга (поток продолжит работу): %s", exc)
 
     def _handle_voice_helper_crash(self, vh: Any) -> None:
         """Пытается перезапустить упавший winws2/winws; при исчерпании попыток переходит в proxy-режим."""
@@ -374,6 +410,8 @@ class PowerWatchdog:
                 )
                 try:
                     if vh.start():
+                        self._last_voice_stable_mono = time.monotonic()
+                        self._warned_unmanaged_voice = False
                         logger.info("[PowerWatchdog] Помощник WinDivert успешно перезапущен.")
                         return
                 except Exception as exc:

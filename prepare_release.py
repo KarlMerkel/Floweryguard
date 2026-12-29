@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import zipfile
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 USER_FILES = {'strategy_scores.json', 'strategy_overrides.json', 'dns_snapshot.json',
               'mtu_snapshot.json', '.env'}
 
@@ -145,10 +145,15 @@ def run_release_contract_tests(root):
     modules = [
         'tests.test_client_compatibility_contract',
         'tests.test_socks_and_system_proxy',
+        'tests.test_http_calibration_and_probes',
         'tests.test_route_policy_contract',
         'tests.test_explicit_routing_options',
         'tests.test_winws2_scope',
         'tests.test_stall_window_fix',
+        'tests.test_v142_reliability',
+        'tests.test_firefox_helper',
+        'tests.test_quic_windivert_fallback',
+        'tests.test_log_window',
     ]
     import sys
     result = subprocess.run([sys.executable, '-m', 'unittest'] + modules, cwd=root)

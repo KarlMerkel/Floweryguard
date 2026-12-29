@@ -1,57 +1,70 @@
-# Flowery 1.4.1 — AutoGuardian, точечный winws2 и исправления стабильности
+# Flowery 1.4.2 — Надёжность `winws2`, точный `AutoGuardian` и HTTP/HTTPS-пробы
 
-Багфикс-релиз поверх **1.4.0** по итогам длительных живых логов и замеров.
+Багфикс-релиз поверх **1.4.1** по итогам живых логов использования (`2026-12-27` и `2026-12-28`).
 
 ## Что исправлено
 
-### 1. Автономный `AutoGuardian` (`/24`) и работа «из коробки»
-- Добавлен модуль [auto_guardian.py](flowguard/auto_guardian.py): отслеживает реальные исходы соединений по обезличенным `/24`-подсетям (без сайт-исключений и зашитых IP).
-- При серии отказов (`silent_drop`, `post_handshake_stall`, `server_error`) автоматически переводит подсеть с фейковых слотов на безфейковые (**`2 → 3 → 6 → 4 → 5 → 1`**), обновляет `subnet_memory.json` + `flowery-seeds.lua` и делает мягкий дебаунснутый перезапуск управляемого `winws2`/`nfqws2` (сторонний `winws2` не трогается).
-- Добавлен глобальный адаптивный `FLOWERY_DEFAULT_STRATEGY` в [flowery-memory.lua](zapret_bin/lua/flowery-memory.lua): когда `>= 2` разные `/24`-подсети уходят со слота `1`, новые подсети сразу стартуют с рабочего безфейкового слота без холодного простоя.
-- Улучшена подсказка при повторном запуске уже работающего `Flowery.exe`; в `--status` отображается состояние `AutoGuardian` и базовый слот.
+### 1. Точная фильтрация `AutoGuardian` по `winws2` hostlist
+- `AutoGuardian` ([auto_guardian.py](flowguard/auto_guardian.py)) теперь учитывает только домены из `winws2_hostlist.txt` и `winws2_auto_hostlist.txt` (с исключением `exclude.txt`) по **точным границам имени**, без подстрочного поиска.
+- Незаблокированные домены и телеметрия вне `hostlist` больше не засоряют окна отказов, `subnet_memory.json` и `FLOWERY_DEFAULT_STRATEGY`.
+- Кэш списков автоматически обновляется при изменении `(path, mtime_ns, size)`.
+- Генерация `winws2_hostlist.txt` стала ленивой: `Flowery.exe --status`, `--self-check` и `--help` больше не создают файл в рабочей папке до реального запуска пакетного движка.
 
-### 2. Исправлены остановки видео YouTube на внешних GGC
-- По живому замеру `winws2` все `fake`-слоты (`tcp_md5`, `tcp_seq`, `badsum`, `tcp_ts`, `ip_ttl=5`, `hostfakesplit`) давали `0/9` на проблемных внешних GGC, а безфейковые `multidisorder` и `multisplit` (`seqovl=2`, `seqovl=681`) пробивали `3/3` IP и `www.youtube.com (>=64 КБ)`.
-- В [packet_engine.py](flowguard/packet_engine.py), [linux_backend.py](flowguard/linux_backend.py) и [strategy_synthesizer.py](flowguard/strategy_synthesizer.py) добавлен 6-й канонический слот `multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=flowery_tls:strategy=6`.
-- Порог подтверждения поднят с `4096` до **`16384`** (`--in-range=-s16384`, `inseq=16384`), чтобы TLS handshake (`4–6 КБ`) не засчитывался ложным успехом до начала видеопотока.
+### 2. Надёжный перезапуск `reload_seeds()` и защита `PowerWatchdog`
+- В `PacketEngine` ([packet_engine.py](flowguard/packet_engine.py)) операции `start()`, `stop()` и `reload_seeds()` защищены общим `RLock`, а `stop()` дожидается реального завершения процесса (`wait(timeout=3)` после `terminate()`, `wait(timeout=2)` после `kill()`).
+- В `reload_seeds()` выставляется флаг `_reloading`, добавлено ожидание до `1.5 с` исчезновения собственного завершающегося `winws2.exe`, чтобы `start()` не принял его за сторонний процесс и не сбросил `managed_by_us`. Ошибки повторного запуска явно логируются как `ERROR`.
+- В `PowerWatchdog` ([power_watchdog.py](flowguard/power_watchdog.py)) тело цикла мониторинга обёрнуто в `try/except` с `logger.exception(...)`, пропущено ложное срабатывание при `_reloading=True`, добавлено предупреждение о `managed_by_us=False` при неработающем движке и **сброс `_voice_restart_attempts` после 600 с стабильной работы `winws2.exe`**.
 
-### 3. Точечный TCP-перехват `winws2`/`nfqws2` и защита игр
-- TCP-профиль `winws2`/`nfqws2` ограничен через `--hostlist` (нормализованный `whitelist.txt` без glob `*` и BOM) + `--hostlist-auto` (при `only_target_domains=false`, логическое OR в `zapret2`) + опциональный `--hostlist-exclude` (`exclude.txt`).
-- Незаблокированные игры, античиты и сторонние приложения больше не получают глобальную инъекцию `tcp_md5`/`multidisorder` в обход `ProxyOverride`.
-- В игровую секцию `ProxyOverride` ([system_proxy.py](flowguard/system_proxy.py)) добавлены `*.epicgames.dev`, `epicgames.dev` (EOS).
+### 3. Переключение на user-space стратегии при падении `winws2` и тихий `SelfCheck`
+- В `DPIBypassProxy` ([proxy.py](flowguard/proxy.py)) отслеживаются переходы состояния `winws2 TCP`. При переходе `True → False` логируется `WARNING` и для заблокированных/белых доменов (кроме игр и Telegram) вместо залипания на `direct` сразу выбирается `combo_tlsrec_tcpsplit` без изменения `strategy_scores.json`. При возврате `winws2` снова используется `direct`.
+- Встроенный `run_local_self_check()` больше не пишет ложный `WARNING` о бинарной пробе `0x16` — настоящие внешние бинарные пакеты по-прежнему логируются с `WARNING`.
 
-### 4. Устранены ложные 15-секундные обрывы `idle_timeout` (`suspect`)
-- Уточнён `TransferProgress.stall_window` ([route_health.py](flowguard/route_health.py)): короткие ответы (`< 12288 Б`) с мелкими HTTP/2 ACK (`< 512 Б`) и долгоживущие keep-alive/long-poll соединения (`> 2` раундов или `> 20 с`) больше не обрываются на 15 с и не штрафуют здоровые IP.
-- Крупные неотвеченные запросы клиента (`>= 512 Б`) после handshake/SETTINGS по-прежнему быстро обрываются на 15 с и передаются в `AutoGuardian`.
+### 4. Пробы и калибровка переведены с голого TLS на HTTP/HTTPS
+- `calibration.py`, `detector.py`, `strategy_synthesizer.py` и `tester.py` проверяют реальный HTTP-ответ (`parse_http_status_code`, `is_acceptable_http_probe_status`), чтение `64 КБ` и детектируют `HTTP 16KB stall` вместо одной лишь успешной TLS-рукопожатия.
+- Порог подтверждения в `strategy_synthesizer.py` выровнен с `winws2`: `--in-range=-s16384`.
+- В `tester.py` заменён устаревший `rr1---sn-4g5ednks.googlevideo.com` на `i.ytimg.com` (`YouTube Media`).
 
-### 5. `Fast-Fallback`, `TG WS Proxy`, `PowerWatchdog` и чистка дубля
-- В `Fast-Fallback` ([proxy.py](flowguard/proxy.py)) при активном `winws2` и отсутствии ротации IP повторный `direct`-дубль на уже `suspect`-адресе пропускается.
-- В `TGWSProxyServer` ([tg_ws_proxy.py](flowguard/tg_ws_proxy.py)) добавлена память рабочего IP `(dc, host)`, экспоненциальный backoff (`60 → 120 → 240 → 480 с`), мгновенный пропуск `stale` при `fallback_tcp=True` и single-flight перепроверка истёкших адресов.
-- В `PowerWatchdog` ([power_watchdog.py](flowguard/power_watchdog.py)) добавлен флаг `_recovery_in_progress` и увеличен `_recovery_cooldown` до `8.0 с` (устранён двойной запуск восстановления после сна).
-- Удалена дублирующая копия кода `Flowery_Release/Floweryguard` и `Flowery_Release/flowguard` (−21 000 строк) — оставлено единое дерево `flowguard/`.
+### 5. Автоматическая работа с Mozilla Firefox без ручных настроек
+- Добавлен [firefox_helper.py](flowguard/firefox_helper.py): при запуске Flowery автоматически применяет официальную политику `policies.json` (`<Firefox>\distribution\policies.json` на Windows, `/etc/firefox/policies/policies.json` на Linux) с `Proxy: {"Mode": "system", "Locked": true}` (на Linux без GNOME — `manual` на `127.0.0.1:8118`).
+- Пользовательский `prefs.js` не изменяется; существующие сторонние/корпоративные политики не перезаписываются; при выходе и `--clean` исходное состояние полностью восстанавливается из `firefox_policies_backup.json`.
+- Явные настройки в `config.ini` (`[proxy]`): `auto_configure_firefox = true` (по умолчанию) и `firefox_disable_ech = false` (при `true` добавляет `DisableEncryptedClientHello`).
 
-### 6. Совместимость с Java, играми и SOCKS5/SOCKS4a + самопроверка
-- Системный `ProxyServer` в реестре Windows теперь пишется в явном формате WinINet **`http=127.0.0.1:8118;https=127.0.0.1:8118`** (без навязывания `socks=`/`ftp=` для Java и игровых TCP-сокетов), а `ensure_active()` и `PowerWatchdog` автоматически обновляют устаревший голый формат.
-- В `ProxyOverride` локальные исключения (`<local>`, `localhost`, `127.*`, RFC 1918) перенесены в начало списка с дедупликацией и контролем лимита WinINet (`2048` симв.).
-- Локальный прокси (`DPIBypassProxy` и `AsyncProxyServer`) переведён в mixed-режим **HTTP/CONNECT + SOCKS5 (RFC 1928) + SOCKS4/4a** на одном порту, с поддержкой TLS/non-TLS и server-first соединений, мгновенным отсечением мусорного бинарного трафика и троттленным `WARNING`-логом протокольных аномалий.
-- Добавлена локальная самопроверка `--self-check` (работает без интернета и без прав администратора), встроенная в запуск прокси, `tests/smoke_frozen.py`, pre-release гейт `prepare_release.py` и Linux CI.
+### 6. Улучшение выбора маршрутов и 7-й слот `winws2`/`nfqws2`
+- В [proxy.py](flowguard/proxy.py) добавлен `_peer_ip_or_fallback()` (`getpeername()[0]`), чтобы при исключении всех IP в `route_health` / `Auto-Strategy` / `Fast-Fallback` никогда не записывалось имя хоста вместо IP.
+- В `_continue_tls_selection()` при активном `winws2` после неудачного `"direct"` на том же IP теперь выполняется переход к user-space fallback-стратегиям (сохраняя `"direct"` первым и уважая ручную `fixed`-стратегию).
+- В [route_recovery.py](flowguard/route_recovery.py) увеличен пул `ProbeScheduler(max_active=4)` и добавлено сохранение поздно завершённой проверенной пробы в пределах текущего `generation` (устраняет голодание параллельных хостов при `tls_timeout`).
+- В [packet_engine.py](flowguard/packet_engine.py), [linux_backend.py](flowguard/linux_backend.py), [strategy_synthesizer.py](flowguard/strategy_synthesizer.py) и [auto_guardian.py](flowguard/auto_guardian.py) добавлен **7-й слот** `hostfakesplit:midhost=midsld:repeats=4:tcp_ts:strategy=7` (RFC 1323 timestamp fooling; ротация `2 → 3 → 6 → 4 → 5 → 7 → 1`).
+
+### 7. Безопасность тестового раннера
+- `tests/test_helldivers_gaming_fixes.py` замокан и больше не вызывает реальный `cleanup_orphaned_winws()`; `tests/run.py` блокирует завершение живых процессов через `powershell`/`pwsh` `Stop-Process`, `kill(` и `.terminate(`.
+
+### 8. Резервная блокировка QUIC (UDP 443), цветной живой журнал и единая версия UI
+- В [packet_engine.py](flowguard/packet_engine.py) и [main.py](flowguard/main.py) добавлен автоматический резервный сброс QUIC Initial (`windivert_part.quic_initial_ietf.txt`, `--filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=drop`) при сбое или недоступности Windows Firewall (например, ошибка `0x2` или сторонний антивирус). Игры, Steam, Discord Voice и STUN не затрагиваются; `--status` различает `АКТИВНА (Firewall)` и `АКТИВНА (WinDivert)`.
+- В [log_viewer.py](flowguard/log_viewer.py) и встроенном живом журнале ([logger.py](flowguard/logger.py)) добавлена цветная подсветка всех типов записей (`DEBUG` серый, `INFO` зелёный/белый, `WARNING` жёлтый, `ERROR` красный, `CRITICAL` белый на красном фоне) и компонентов с поддержкой VT100 на Windows и сохранением цвета многострочных трассировок; при выводе не в терминал и при `NO_COLOR` ANSI-коды не добавляются.
+- Заголовки и баннер в [main.py](flowguard/main.py) переведены на `__version__` (`v1.4.2` вместо устаревшей строки `v1.4.0`).
 
 ## Установка и обновление
 
 **Windows x64:**
-1. Скачайте `Flowery-v1.4.1-windows-x64.zip` и распакуйте в отдельную папку.
+1. Скачайте `Flowery-v1.4.2-windows-x64.zip` и распакуйте в отдельную папку.
 2. Закройте прежний Flowery через `0` или `Ctrl+C` (при наличии остаточного `winws2.exe` завершите его).
 3. Запустите `start.bat` от имени Администратора.
 
 **Linux x64:**
-1. Скачайте `Flowery-v1.4.1-linux-x64.tar.gz` и распакуйте (`tar -xzf Flowery-v1.4.1-linux-x64.tar.gz`).
+1. Скачайте `Flowery-v1.4.2-linux-x64.tar.gz` и распакуйте (`tar -xzf Flowery-v1.4.2-linux-x64.tar.gz`).
 2. Запустите `sudo ./start.sh` (остановка: `Ctrl+C`, аварийная очистка правил: `sudo ./stop.sh`).
 
-Исходники: `Flowery-v1.4.1-source.zip`. Контрольные суммы: `SHA256SUMS.txt`.
+Исходники: `Flowery-v1.4.2-source.zip`. Контрольные суммы: `SHA256SUMS.txt`.
 
-## Известные ограничения
+## Известные ограничения и что не проверялось вживую
 
 - Flowery не является VPN и не меняет внешний IP.
+- На сетях с полным L3-блэкхолом по IP (когда дропается сам TCP SYN) пакетная десинхронизация и прокси не помогут без внешнего туннеля.
 - Локальный `TG WS Proxy` обслуживает MTProto и сигнализацию звонков Telegram; сами звонки (`tgcalls`/WebRTC UDP) требуют отдельного UDP-обхода или внешнего релея.
 - На сетях, где оператор выборочно дропает UDP-потоки на уровне L3/CGNAT/ECMP, локальные фейки `winws2` не гарантируют 100% стабильности всех соединений.
-- В `Flowery-v1.4.1` Linux-бэкенд проверен модульными тестами и CI-сборкой; живой прогон с `root` + `nfqws2` остаётся за пользователем.
+- **Не проверялось вживую в этом релизе:**
+  - живой сброс QUIC через WinDivert (`block_quic_windivert=True`) — проверен через `winws2.exe --dry-run` и юнит-тесты; на контрольном запуске `v1.4.2` штатно сработал Windows Firewall;
+  - фильтрация QUIC v2 (фильтр `windivert_part.quic_initial_ietf.txt` рассчитан на RFC 9000 QUIC v1 Initial);
+  - визуальная проверка `about:policies` в интерфейсе Firefox (применение `policies.json` подтверждено по логу и `--status`);
+  - живой прогон Linux-бэкенда с `root` + `nfqws2` (проверен модульными тестами и CI-сборкой).
+  - отдельный вызов `--status` для `Telegram WS Proxy` проверяет локальный объект процесса и может показывать `ВЫКЛ`, пока работает основной экземпляр Flowery.

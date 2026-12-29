@@ -15,8 +15,9 @@
 
 import os
 import sys
-import time
+import ssl
 import socket
+import time
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,7 @@ if base_pkg_dir not in sys.path:
 
 from flowguard.config import get_app_base_dir
 from flowguard.dns_router import DNSRouter
+from flowguard.http_handler import is_acceptable_http_probe_status, parse_http_status_code
 from flowguard.logger import get_logger
 from flowguard.sni_spoofer import build_fake_client_hello
 from flowguard.strategy import (
@@ -65,6 +67,7 @@ FAST_CALIBRATION_DOMAINS: List[str] = [
     "ntc.party",
     "www.bbc.com",
     "proton.me",
+    "soundcloud.com",
 ]
 
 FULL_CALIBRATION_DOMAINS: List[str] = [
@@ -338,6 +341,239 @@ def probe_tls_strategy(
             logger.debug("Error closing probe socket: %s", e)
 
 
+def _resolve_probe_ip(
+    domain: str,
+    ip: Optional[str],
+    timeout: float,
+    dns_router: Optional[DNSRouter] = None,
+) -> Tuple[Optional[str], str]:
+    """Возвращает (target_ip, error_detail) через hedged DoH / fallback / системный DNS."""
+    if ip:
+        return ip, ""
+    target_ip: Optional[str] = None
+    try:
+        if dns_router is not None:
+            try:
+                ips = dns_router.resolve(domain)
+                if ips:
+                    target_ip = ips[0]
+            except Exception:
+                target_ip = None
+        if not target_ip and resolve_fallback_dns is not None:
+            try:
+                target_ip = resolve_fallback_dns(domain)
+            except Exception:
+                target_ip = None
+        if not target_ip:
+            try:
+                try:
+                    from flowguard.proxy import _resolve_system_dns
+                except ImportError:
+                    from Floweryguard.proxy import _resolve_system_dns
+                addr_infos = _resolve_system_dns(domain, 443, min(1.5, timeout))
+                for ai in addr_infos:
+                    ip_cand = ai[4][0]
+                    if ip_cand and ":" not in ip_cand:
+                        target_ip = ip_cand
+                        break
+                if not target_ip and addr_infos:
+                    target_ip = addr_infos[0][4][0]
+            except ImportError:
+                target_ip = socket.gethostbyname(domain)
+        if not target_ip:
+            return None, "DNS timeout"
+        return target_ip, ""
+    except Exception as de:
+        return None, f"DNS error: {de}"
+
+
+def probe_http_strategy(
+    domain: str,
+    strategy: str,
+    ip: Optional[str] = None,
+    timeout: float = 3.0,
+    read_limit: int = 65536,
+    path: str = "/",
+    dns_router: Optional[DNSRouter] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> Tuple[bool, float, str]:
+    """Выполняет реальную HTTPS/HTTP-пробу с применением user-space стратегии на ClientHello.
+
+    Использует ssl.MemoryBIO: извлекает реальный OpenSSL ClientHello, отправляет его
+    через STRATEGY_DISPATCH[strategy], завершает TLS handshake, шлёт GET / HTTP/1.1,
+    валидирует HTTP-статус и читает до read_limit байт с детекцией 16KB stall.
+    """
+    t0 = time.time()
+    target_ip, dns_err = _resolve_probe_ip(domain, ip, timeout, dns_router=dns_router)
+    if not target_ip:
+        return False, (time.time() - t0) * 1000.0 if dns_err == "DNS timeout" else 0.0, dns_err
+
+    family = socket.AF_INET6 if ":" in str(target_ip) else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception as e:
+            logger.debug("Failed setting TCP_NODELAY on HTTP probe socket: %s", e)
+
+        time.sleep(random.uniform(0.010, 0.040))
+
+        try:
+            sock.connect((target_ip, 443))
+        except (socket.timeout, TimeoutError):
+            return False, (time.time() - t0) * 1000.0, "Connect timeout (TSPU drop)"
+        except ConnectionResetError:
+            return False, (time.time() - t0) * 1000.0, "Connect TCP RST (TSPU block)"
+        except Exception as ce:
+            return False, (time.time() - t0) * 1000.0, f"Connect failed: {ce}"
+
+        in_bio = ssl.MemoryBIO()
+        out_bio = ssl.MemoryBIO()
+        ctx = ssl_context or ssl.create_default_context()
+        ssl_obj = ctx.wrap_bio(in_bio, out_bio, server_hostname=domain)
+
+        # 1. Получаем реальный OpenSSL ClientHello и применяем стратегию
+        try:
+            ssl_obj.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        except ssl.SSLError as exc:
+            return False, (time.time() - t0) * 1000.0, f"TLS error: {exc}"
+
+        ch_bytes = out_bio.read()
+        executor = STRATEGY_DISPATCH.get(strategy, StrategyExecutor.direct)
+        try:
+            if ch_bytes:
+                executor(sock, ch_bytes, delay=random.uniform(0.001, 0.003))
+        except Exception as se:
+            return False, (time.time() - t0) * 1000.0, f"Send error: {se}"
+
+        def _flush_out() -> None:
+            while out_bio.pending:
+                data = out_bio.read()
+                if data:
+                    sock.sendall(data)
+
+        # 2. Завершаем реальный TLS handshake
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        saw_server_chunk = False
+        while True:
+            try:
+                ssl_obj.do_handshake()
+                _flush_out()
+                break
+            except ssl.SSLWantReadError:
+                _flush_out()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False, (time.time() - t0) * 1000.0, "TSPU Timeout"
+                sock.settimeout(max(0.05, rem))
+                try:
+                    chunk = sock.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    return False, (time.time() - t0) * 1000.0, "TSPU Timeout"
+                except ConnectionResetError:
+                    return False, (time.time() - t0) * 1000.0, "TSPU TCP RST"
+                if not chunk:
+                    return False, (time.time() - t0) * 1000.0, "Invalid TLS response (Silent drop / DPI block)"
+                if not saw_server_chunk:
+                    saw_server_chunk = True
+                    if chunk.startswith(b"HTTP/"):
+                        return False, (time.time() - t0) * 1000.0, "HTTP block page injection"
+                    if len(chunk) >= 2 and chunk[0] == 0x15:
+                        alert_desc = f"0x{chunk[-1]:02x}"
+                        return False, (time.time() - t0) * 1000.0, f"TLS Alert ({alert_desc})"
+                in_bio.write(chunk)
+            except ssl.SSLWantWriteError:
+                _flush_out()
+            except ssl.SSLError as exc:
+                return False, (time.time() - t0) * 1000.0, f"TLS error: {exc}"
+            except ConnectionResetError:
+                return False, (time.time() - t0) * 1000.0, "TSPU TCP RST"
+            except Exception as exc:
+                return False, (time.time() - t0) * 1000.0, str(exc)
+
+        # 3. Отправляем реальный HTTP/1.1 GET и читаем тело до read_limit
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {domain}\r\n"
+            f"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
+            f"Accept-Encoding: identity\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii", errors="ignore")
+        try:
+            ssl_obj.write(req)
+            _flush_out()
+        except ConnectionResetError:
+            return False, (time.time() - t0) * 1000.0, "TSPU TCP RST"
+        except Exception as exc:
+            return False, (time.time() - t0) * 1000.0, f"HTTP send error: {exc}"
+
+        read_deadline = time.monotonic() + max(float(timeout), 3.5)
+        head_buf = bytearray()
+        total = 0
+        while total < read_limit:
+            try:
+                data = ssl_obj.read(min(16384, read_limit - total))
+                if not data:
+                    break
+                if len(head_buf) < 256:
+                    head_buf.extend(data[:256 - len(head_buf)])
+                total += len(data)
+            except ssl.SSLZeroReturnError:
+                break
+            except ssl.SSLWantReadError:
+                _flush_out()
+                rem = read_deadline - time.monotonic()
+                if rem <= 0:
+                    latency = (time.time() - t0) * 1000.0
+                    if 10240 <= total <= 26624:
+                        return False, latency, f"HTTP 16KB stall ({total}B)"
+                    return False, latency, f"HTTP read timeout ({total}B)"
+                sock.settimeout(max(0.05, rem))
+                try:
+                    raw = sock.recv(16384)
+                except (socket.timeout, TimeoutError):
+                    latency = (time.time() - t0) * 1000.0
+                    if 10240 <= total <= 26624:
+                        return False, latency, f"HTTP 16KB stall ({total}B)"
+                    return False, latency, f"HTTP read timeout ({total}B)"
+                except ConnectionResetError:
+                    latency = (time.time() - t0) * 1000.0
+                    if 10240 <= total <= 26624:
+                        return False, latency, f"HTTP 16KB stall ({total}B)"
+                    return False, latency, "TSPU TCP RST"
+                if not raw:
+                    break
+                in_bio.write(raw)
+            except ssl.SSLWantWriteError:
+                _flush_out()
+            except (socket.timeout, TimeoutError):
+                latency = (time.time() - t0) * 1000.0
+                if 10240 <= total <= 26624:
+                    return False, latency, f"HTTP 16KB stall ({total}B)"
+                return False, latency, f"HTTP read timeout ({total}B)"
+            except ssl.SSLError as exc:
+                return False, (time.time() - t0) * 1000.0, f"TLS error: {exc}"
+            except ConnectionResetError:
+                return False, (time.time() - t0) * 1000.0, "TSPU TCP RST"
+
+        latency = (time.time() - t0) * 1000.0
+        code = parse_http_status_code(bytes(head_buf))
+        if code <= 0:
+            return False, latency, "Invalid HTTP response"
+        if not is_acceptable_http_probe_status(domain, code):
+            return False, latency, f"HTTP {code} ({total}B)"
+        size_str = f"{total // 1024}KB" if total >= 1024 else f"{total}B"
+        return True, latency, f"HTTP {code} OK ({size_str})"
+    finally:
+        try:
+            sock.close()
+        except Exception as e:
+            logger.debug("Error closing HTTP probe socket: %s", e)
+
+
 # ---------------------------------------------------------------------------
 # 3. Диспетчер калибровки (user-space + пакетный автосинтез winws2)
 # ---------------------------------------------------------------------------
@@ -457,13 +693,13 @@ class StrategyCalibrator:
         total_probes = len(target_domains) * len(strategies_to_test)
         completed_probes = 0
         strat_stats: Dict[str, Dict[str, Any]] = {
-            s: {"success": 0, "total": 0, "latency_sum": 0.0, "domains_won": 0}
+            s: {"success": 0, "total": 0, "latency_sum": 0.0, "domains_won": 0, "stall_16k_count": 0}
             for s in strategies_to_test
         }
         domain_matrix: Dict[str, Dict[str, Tuple[bool, float]]] = {d: {} for d in target_domains}
 
         logger.info(
-            "[Калибровка] Старт режима '%s': %d доменов x %d стратегий (предзагружено IP: %d)",
+            "[Калибровка] Старт HTTP-режима '%s': %d доменов x %d стратегий (предзагружено IP: %d)",
             mode, len(target_domains), len(strategies_to_test), len(ip_cache),
         )
 
@@ -471,12 +707,12 @@ class StrategyCalibrator:
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             future_to_probe = {
                 executor.submit(
-                    probe_tls_strategy,
+                    probe_http_strategy,
                     domain,
                     strategy,
                     ip=ip_cache.get(domain),
                 ) if domain in ip_cache else executor.submit(
-                    probe_tls_strategy,
+                    probe_http_strategy,
                     domain,
                     strategy,
                 ): (domain, strategy)
@@ -501,18 +737,27 @@ class StrategyCalibrator:
                 if success:
                     strat_stats[strategy]["success"] += 1
                     strat_stats[strategy]["latency_sum"] += latency
+                elif "16KB stall" in detail:
+                    strat_stats[strategy]["stall_16k_count"] += 1
 
                 if self.engine:
                     if success:
                         self.engine.record_success(domain, strategy, rtt_ms=latency, is_calibration=True)
                     else:
-                        is_tspu = "TSPU" in detail or "RST" in detail or "Timeout" in detail
+                        detail_low = detail.lower()
+                        is_tspu = (
+                            "TSPU" in detail
+                            or "RST" in detail
+                            or "Timeout" in detail
+                            or "stall" in detail_low
+                            or "block page" in detail_low
+                        )
                         self.engine.record_failure(domain, strategy, is_tspu=is_tspu, is_calibration=True)
 
                 if progress_callback:
                     progress_callback(completed_probes, total_probes, domain, strategy, success)
 
-        logger.info("[Калибровка] Синтетическая калибровка завершена; боевые веса strategy_scores.json не изменялись")
+        logger.info("[Калибровка] HTTP-калибровка стратегий завершена; боевые веса strategy_scores.json не изменялись")
 
         for domain, strats in domain_matrix.items():
             successful = [(s, lat) for s, (succ, lat) in strats.items() if succ]
@@ -533,6 +778,7 @@ class StrategyCalibrator:
                 "success_rate": rate,
                 "avg_latency": avg_lat,
                 "domains_won": data["domains_won"],
+                "stall_16k_count": data["stall_16k_count"],
             })
 
         ranked_strategies.sort(key=lambda x: (-x["success_rate"], x["avg_latency"]))
@@ -663,14 +909,14 @@ class WarmUpHarvester:
                             continue
 
                     strat = self.strategy_engine.select_strategy(domain)
-                    success, latency, _ = probe_tls_strategy(domain, strat, timeout=2.0, dns_router=router)
+                    success, latency, _ = probe_http_strategy(domain, strat, timeout=2.5, dns_router=router)
                     if success:
                         self.strategy_engine.record_success(domain, strat, rtt_ms=latency, is_calibration=True)
                         logger.debug("[WarmUpHarvester] Прогрет %s -> %s (latency=%.1fms)", domain, strat, latency)
                     else:
                         fb_strat = self.strategy_engine.get_fallback_strategy(domain, failed_strategy=strat)
                         if fb_strat != strat:
-                            success_fb, lat_fb, _ = probe_tls_strategy(domain, fb_strat, timeout=2.0, dns_router=router)
+                            success_fb, lat_fb, _ = probe_http_strategy(domain, fb_strat, timeout=2.5, dns_router=router)
                             if success_fb:
                                 self.strategy_engine.record_success(domain, fb_strat, rtt_ms=lat_fb, is_calibration=True)
                                 self.strategy_engine.record_failure(domain, strat, is_tspu=True, is_calibration=True)
@@ -713,7 +959,9 @@ def print_calibration_report(report: Dict[str, Any], elapsed: float) -> None:
         else:
             stars = "\033[91m★☆☆☆☆\033[0m"
         marker = "\033[1;92m🏆 [ЛИДЕР]\033[0m" if i == 0 else ""
-        print(f"  {s_name:<24} {rate_str:<14} {lat_str:<10} {won_str:<18} {stars} {marker}")
+        stall_cnt = int(r.get("stall_16k_count", 0) or 0)
+        stall_str = f" \033[91m[16KB stall: {stall_cnt}]\033[0m" if stall_cnt > 0 else ""
+        print(f"  {s_name:<24} {rate_str:<14} {lat_str:<10} {won_str:<18} {stars} {marker}{stall_str}")
 
     ps = report.get("packet_synthesis")
     if isinstance(ps, dict):
@@ -727,7 +975,7 @@ def print_calibration_report(report: Dict[str, Any], elapsed: float) -> None:
         else:
             print(f"\n\033[93m[!] Пакетный автосинтез winws2 пропущен/ошибка: {ps.get('error')}\033[0m")
 
-    print("\n\033[92m[+] Синтетическая калибровка завершена (боевые веса strategy_scores.json не изменялись).\033[0m")
+    print("\n\033[92m[+] HTTP-калибровка стратегий завершена (боевые веса strategy_scores.json не изменялись).\033[0m")
     print(f"\033[96m[+] Оптимальная user-space стратегия: \033[1;97m{winner}\033[0m\n")
     logger.info("Калибровка завершена за %.1fs (%d проверок). Оптимальная стратегия: %s", elapsed, report.get("completed_probes", 0), winner)
 

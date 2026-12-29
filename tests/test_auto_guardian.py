@@ -81,8 +81,8 @@ class TestAutoGuardian(unittest.TestCase):
             clock=self.clock,
             wall_clock=self.wall,
         )
-        # Старт с 1 (tried={1}): обход безфейковых 2->3->6->4, затем 5, затем новый цикл снова с безфейкового 2.
-        expected = [2, 3, 6, 4, 5, 2]
+        # Старт с 1 (tried={1}): обход безфейковых 2->3->6->4, затем ортогональный tcp_ts 7, затем 5, затем новый цикл с 2.
+        expected = [2, 3, 6, 4, 7, 5, 2]
         got = []
         for idx in range(len(expected)):
             ag.on_observation("x.example", "203.0.113.5", kind="silent_drop")
@@ -206,6 +206,10 @@ class TestAutoGuardian(unittest.TestCase):
             "multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=flowery_tls:strategy=6" in a
             for a in args
         ))
+        self.assertTrue(any(
+            "hostfakesplit:midhost=midsld:repeats=4:tcp_ts:strategy=7" in a
+            for a in args
+        ))
 
     def test_default_strategy_written_when_two_subnets_fail_fake_slot_1(self):
         ag = AutoGuardian(
@@ -236,6 +240,26 @@ class TestAutoGuardian(unittest.TestCase):
         with open(self.seeds_path, "r", encoding="utf-8") as f:
             self.assertNotIn("FLOWERY_DEFAULT_STRATEGY", f.read())
 
+    def test_default_strategy_flips_when_failures_double_confirmed_fake(self):
+        ag = AutoGuardian(
+            memory=self.memory,
+            seeds_lua_path=self.seeds_path,
+            network_fp="home",
+            failure_threshold=2,
+            clock=self.clock,
+            wall_clock=self.wall,
+        )
+        # 1 подсеть подтвердила slot 1, но 2 другие провалились на slot 1 -> default_strategy=2.
+        ag.on_observation("ok.example", "198.51.100.1", kind="progress", rx_bytes=70000)
+        ag.on_observation("a.example", "203.0.113.1", kind="silent_drop")
+        ag.on_observation("a.example", "203.0.113.1", kind="silent_drop")
+        self.assertIsNone(ag.default_strategy)
+        ag.on_observation("b.example", "192.0.2.1", kind="silent_drop")
+        ag.on_observation("b.example", "192.0.2.1", kind="silent_drop")
+        self.assertEqual(ag.default_strategy, 2)
+        with open(self.seeds_path, "r", encoding="utf-8") as f:
+            self.assertIn("FLOWERY_DEFAULT_STRATEGY = 2", f.read())
+
     def test_winws2_dry_run_accepts_default_strategy_lua(self):
         import subprocess
         pe = PacketEngine(mode="hybrid", tcp_desync=True, tcp_fooling="md5sig", tcp_autottl=True)
@@ -263,6 +287,85 @@ class TestAutoGuardian(unittest.TestCase):
         res = subprocess.run(args, cwd=pe.bin_dir, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("command line parameters verified", res.stdout)
+
+    def test_hostlist_scoping_boundaries_exclude_and_default_strategy(self):
+        hl_main = os.path.join(self.tmp.name, "winws2_hostlist.txt")
+        hl_auto = os.path.join(self.tmp.name, "winws2_auto_hostlist.txt")
+        hl_excl = os.path.join(self.tmp.name, "exclude.txt")
+        with open(hl_main, "w", encoding="utf-8") as f:
+            f.write("# основной список\nexample.com\n*.video.example.org\n")
+        with open(hl_auto, "w", encoding="utf-8") as f:
+            f.write("auto.example.net\n")
+        with open(hl_excl, "w", encoding="utf-8") as f:
+            f.write("bypass.example.com\n")
+
+        pe = self._make_engine()
+        ag = AutoGuardian(
+            memory=self.memory,
+            packet_engine=pe,
+            seeds_lua_path=self.seeds_path,
+            network_fp="home",
+            hostlist_files=[hl_main, hl_auto],
+            exclude_files=[hl_excl],
+            failure_threshold=2,
+            clock=self.clock,
+            wall_clock=self.wall,
+        )
+
+        # Домены вне hostlist, ложное совпадение по подстроке и exclude не влияют на окна и default_strategy.
+        for host in (
+            "yandex.ru",
+            "telemetry.music.yandex.net",
+            "notexample.com",
+            "fake-example.com",
+            "bypass.example.com",
+            "sub.bypass.example.com",
+            "other.example.org",
+            "",
+        ):
+            self.assertIsNone(ag.on_observation(host, "198.51.100.1", kind="silent_drop"))
+            self.assertIsNone(ag.on_observation(host, "198.51.100.1", kind="silent_drop"))
+            self.assertIsNone(ag.on_observation(host, "203.0.113.1", kind="silent_drop"))
+            self.assertIsNone(ag.on_observation(host, "203.0.113.1", kind="silent_drop"))
+        self.assertIsNone(ag.default_strategy)
+        self.assertEqual(ag.adaptations_count, 0)
+        self.assertFalse(os.path.exists(self.mem_path))
+
+        # Домены и поддомены из winws2_hostlist.txt и winws2_auto_hostlist.txt учитываются по границам имени.
+        self.assertIsNone(ag.on_observation("sub.example.com", "198.51.100.10", kind="silent_drop"))
+        self.assertEqual(ag.on_observation("edge.video.example.org.", "198.51.100.11", kind="silent_drop"), 2)
+        self.assertIsNone(ag.default_strategy)
+
+        self.assertIsNone(ag.on_observation("auto.example.net", "203.0.113.20", kind="silent_drop"))
+        self.assertEqual(ag.on_observation("api.auto.example.net:443", "203.0.113.21", kind="silent_drop"), 2)
+        self.assertEqual(ag.default_strategy, 2)
+        self.assertEqual(ag.adaptations_count, 2)
+        with open(self.seeds_path, "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("FLOWERY_DEFAULT_STRATEGY = 2", txt)
+        self.assertIn('["198.51.100.0/24"] = 2,', txt)
+        self.assertIn('["203.0.113.0/24"] = 2,', txt)
+
+    def test_hostlist_reload_detects_updated_auto_hostlist(self):
+        hl_auto = os.path.join(self.tmp.name, "winws2_auto_hostlist.txt")
+        ag = AutoGuardian(
+            memory=self.memory,
+            seeds_lua_path=self.seeds_path,
+            network_fp="home",
+            hostlist_files=[hl_auto],
+            failure_threshold=2,
+            clock=self.clock,
+            wall_clock=self.wall,
+        )
+        # Пока файл не создан — ни один хост не попадает в область наблюдения.
+        self.assertIsNone(ag.on_observation("later.example", "198.51.100.1", kind="silent_drop"))
+        self.assertIsNone(ag.on_observation("later.example", "198.51.100.1", kind="silent_drop"))
+        self.assertEqual(ag.adaptations_count, 0)
+
+        with open(hl_auto, "w", encoding="utf-8") as f:
+            f.write("later.example\n")
+        self.assertIsNone(ag.on_observation("later.example", "198.51.100.1", kind="silent_drop"))
+        self.assertEqual(ag.on_observation("later.example", "198.51.100.1", kind="silent_drop"), 2)
 
 
 if __name__ == "__main__":

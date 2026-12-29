@@ -188,9 +188,13 @@ class TestHelldiversGamingFixes(unittest.TestCase):
         self.assertIn(b"Host: patch.inca.co.kr", obfuscated)
 
     def test_cleanup_orphaned_winws(self):
-        """Проверка вызова cleanup_orphaned_winws без исключений."""
+        """Проверка вызова cleanup_orphaned_winws без исключений и без убийства живого winws2."""
+        from unittest.mock import patch
         try:
-            cleanup_orphaned_winws()
+            with patch("subprocess.run") as mock_run, \
+                 patch("flowguard.packet_engine.os.path.exists", return_value=False):
+                cleanup_orphaned_winws()
+            self.assertTrue(mock_run.called)
         except Exception as e:
             self.fail(f"cleanup_orphaned_winws raised exception: {e}")
 

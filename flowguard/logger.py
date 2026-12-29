@@ -81,6 +81,11 @@ _LIVE_LOG.setFormatter(logging.Formatter(
 def show_live_log(output=None, stop_requested=None):
     """Показывает последние события и новые записи; Enter/Ctrl+C возвращает в меню."""
     output = output or sys.stdout
+    try:
+        from flowguard.log_viewer import _supports_color, colorize_log_line, format_color_legend
+    except ImportError:
+        from Floweryguard.log_viewer import _supports_color, colorize_log_line, format_color_legend
+    use_color = _supports_color(output)
     if stop_requested is None:
         if os.name == 'nt':
             import msvcrt
@@ -89,12 +94,17 @@ def show_live_log(output=None, stop_requested=None):
             import select
             stop_requested = lambda: bool(select.select([sys.stdin], [], [], 0)[0])
     print('Живой журнал. Enter или Ctrl+C — вернуться; службы продолжат работу.', file=output)
+    print(format_color_legend(enable_color=use_color), file=output)
     sequence = 0
+    active_level = ''
     try:
         while not stop_requested():
             sequence, lines = _LIVE_LOG.since(sequence)
             for line in lines:
-                print(line, file=output)
+                colored, active_level = colorize_log_line(
+                    line, enable_color=use_color, active_level=active_level
+                )
+                print(colored, end='\n', file=output)
             output.flush()
             time.sleep(.2)
     except KeyboardInterrupt:

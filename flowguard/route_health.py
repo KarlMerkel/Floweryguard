@@ -120,7 +120,9 @@ class TransferProgress:
         if reason == 'client_eof' and self.client_closed_at is not None:
             now = self.client_closed_at
         if self.incomplete_record:
-            waiting_since = self.last_received
+            # last_received == 0.0 означает, что байты внутри туннеля ещё не приходили:
+            # нельзя вычитать 0.0 из time.monotonic() и ложно помечать client_reset (0.00 с) как suspect.
+            waiting_since = self.last_received if self.last_received else self.first_sent
         elif self._awaiting_reply and self._awaiting_since is not None:
             waiting_since = self._awaiting_since
         else:

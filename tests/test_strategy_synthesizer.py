@@ -184,15 +184,32 @@ class TestStrategySynthesizer(unittest.TestCase):
             mem.record("net", "198.51.100.5", strategy_slot=3, ok=True, ttfb_ms=120)
         self.assertEqual(mem.get_slot("net", "198.51.100.99"), 3)
 
-    def test_canonical_genes_match_packet_engine_slots_1_to_6(self):
+    def test_canonical_genes_match_packet_engine_slots_1_to_7(self):
         pe = PacketEngine(mode="hybrid", tcp_desync=True, tcp_fooling="md5sig", tcp_autottl=True, split_seqovl=16, repeats=6)
         args = pe.build_winws2_args()
         genes = get_canonical_circular_genes(split_seqovl=16, repeats=6)
-        self.assertEqual(len(genes), 6)
+        self.assertEqual(len(genes), 7)
         self.assertEqual(genes[5].seqovl, 681)
+        self.assertEqual(genes[6].kind, "hostfakesplit")
+        self.assertEqual(genes[6].fooling, "tcp_ts")
         for idx, gene in enumerate(genes, 1):
             for expected_arg in gene.to_lua_args(strategy_index=idx):
                 self.assertIn(expected_arg, args)
+
+    def test_compute_default_strategy_selects_non_fake_majority(self):
+        from flowguard.strategy_synthesizer import compute_default_strategy
+
+        self.assertIsNone(compute_default_strategy({"198.51.100.0/24": 1, "203.0.113.0/24": 2}))
+        self.assertIsNone(compute_default_strategy({"198.51.100.0/24": 1, "203.0.113.0/24": 1, "192.0.2.0/24": 2}))
+        self.assertEqual(
+            compute_default_strategy({
+                "198.51.100.0/24": 1,
+                "203.0.113.0/24": 6,
+                "192.0.2.0/24": 6,
+                "10.0.0.0/24": 2,
+            }),
+            6,
+        )
 
 
 if __name__ == "__main__":

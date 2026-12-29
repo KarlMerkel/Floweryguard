@@ -6,9 +6,12 @@
 """
 
 import socket
+import ssl
+import time
 import urllib.request
 import urllib.parse
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple
+from flowguard.http_handler import is_acceptable_http_probe_status, parse_http_status_code
 from flowguard.ttl_fix import TTLManager
 from flowguard.logger import get_logger
 
@@ -233,38 +236,86 @@ def check_dns_poisoning(test_host: str = "www.youtube.com", timeout: float = 2.0
         return True, f"Системный DNS не разрешил {test_host}: {exc}"
 
 
-def check_16kb_stall(target_ip: str, host: str, timeout: float = 3.0) -> bool:
-    """Аккуратная read-only HTTPS-проба обрыва передачи на ~10–24 КБ (TCP 16-20 silent-drop)."""
-    import ssl
+def check_https_http(
+    host: str,
+    ip: Optional[str] = None,
+    path: str = "/",
+    timeout: float = 2.5,
+    read_limit: int = 32768,
+) -> Dict[str, Any]:
+    """Выполняет read-only HTTPS/HTTP-проверку: TCP, TLS, GET / HTTP/1.1, статус и 16KB stall."""
+    result: Dict[str, Any] = {
+        "ok": False,
+        "tcp_connected": False,
+        "tls_ok": False,
+        "http_status": 0,
+        "bytes_received": 0,
+        "ttfb_ms": 0.0,
+        "stall_16k": False,
+        "error": "",
+    }
+    target_ip = ip or host
+    t0 = time.perf_counter()
     s = None
     try:
         s = socket.create_connection((target_ip, 443), timeout=timeout)
         s.settimeout(timeout)
+        result["tcp_connected"] = True
         ctx = ssl.create_default_context()
         with ctx.wrap_socket(s, server_hostname=host) as tls:
+            s = None
+            result["tls_ok"] = True
             tls.settimeout(timeout)
-            tls.sendall(
-                f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
-                f"Accept-Encoding: identity\r\nConnection: close\r\n\r\n".encode("ascii")
-            )
+            req = (
+                f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
+                f"Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            ).encode("ascii", errors="ignore")
+            tls.sendall(req)
             received = 0
-            try:
-                while received < 32768:
+            head_buf = bytearray()
+            while received < read_limit:
+                try:
                     chunk = tls.recv(4096)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-            except (socket.timeout, TimeoutError):
-                return 10240 <= received <= 24576
-        return False
-    except Exception:
-        return False
+                except (socket.timeout, TimeoutError):
+                    result["bytes_received"] = received
+                    result["http_status"] = parse_http_status_code(bytes(head_buf))
+                    if 10240 <= received <= 26624:
+                        result["stall_16k"] = True
+                        result["error"] = "stall_16k"
+                    else:
+                        result["error"] = f"read_timeout_{received}"
+                    return result
+                if not chunk:
+                    break
+                if result["ttfb_ms"] == 0.0:
+                    result["ttfb_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                if len(head_buf) < 256:
+                    head_buf.extend(chunk[:256 - len(head_buf)])
+                received += len(chunk)
+            result["bytes_received"] = received
+            code = parse_http_status_code(bytes(head_buf))
+            result["http_status"] = code
+            if code <= 0:
+                result["error"] = "invalid_http"
+            elif not is_acceptable_http_probe_status(host, code):
+                result["error"] = f"http_{code}"
+            else:
+                result["ok"] = True
+            return result
+    except Exception as exc:
+        result["error"] = type(exc).__name__
+        return result
     finally:
         if s is not None:
             try:
                 s.close()
             except Exception:
                 pass
+
+
+def check_16kb_stall(target_ip: str, host: str, timeout: float = 3.0) -> bool:
+    """Аккуратная read-only HTTPS-проба обрыва передачи на ~10–26 КБ (TCP 16-20 silent-drop)."""
+    return bool(check_https_http(host, ip=target_ip, timeout=timeout, read_limit=32768)["stall_16k"])
 
 
 class NetworkDetector:
@@ -294,14 +345,15 @@ class NetworkDetector:
         logger.info(f"Диагностика перехвата тетеринга: {tether_blocked} ({tether_details})")
 
         # -------------------------------------------------------------
-        # АНАЛИЗ 2: Доступность белого списка
+        # АНАЛИЗ 2: Доступность белого списка (HTTP/HTTPS)
         # -------------------------------------------------------------
         whitelisted_ok = False
         active_whitelisted_sni = "gosuslugi.ru"
         for sni in WHITELIST_SNI_CANDIDATES:
             try:
                 ip = socket.gethostbyname(sni)
-                if check_port_open(ip, 443, timeout=1.5):
+                wl_res = check_https_http(sni, ip=ip, timeout=2.0, read_limit=8192)
+                if wl_res["ok"]:
                     whitelisted_ok = True
                     active_whitelisted_sni = sni
                     break
@@ -310,10 +362,10 @@ class NetworkDetector:
                 continue
         self.results["whitelisted_accessible"] = whitelisted_ok
         self.results["active_whitelisted_sni"] = active_whitelisted_sni
-        logger.info(f"Диагностика доступности белого списка: {whitelisted_ok} (активный SNI={active_whitelisted_sni})")
+        logger.info(f"Диагностика доступности белого списка (HTTP): {whitelisted_ok} (активный SNI={active_whitelisted_sni})")
 
         # -------------------------------------------------------------
-        # АНАЛИЗ 3: Доступность внешнего интернета и L7 фильтрация
+        # АНАЛИЗ 3: Доступность внешнего интернета и L7 фильтрация (HTTP/HTTPS)
         # -------------------------------------------------------------
         dns_open = False
         for dns_ip, port in PUBLIC_DNS:
@@ -324,6 +376,8 @@ class NetworkDetector:
         logger.info(f"Диагностика внешнего DNS (UDP 53): {'ОТКРЫТ' if dns_open else 'ЗАКРЫТ'}")
 
         ip_reachable_count = 0
+        http_reachable_count = 0
+        stall_detected = False
         resolved_sample_ip = None
         for t in BLOCKED_TARGETS:
             target_ip = t["ip"]
@@ -335,27 +389,39 @@ class NetworkDetector:
                 logger.debug(f"Ошибка DNS резолва {t['host']}: {e}")
             if resolved_sample_ip is None:
                 resolved_sample_ip = target_ip
-            if check_port_open(target_ip, t["port"]):
+            res = check_https_http(t["host"], ip=target_ip, timeout=2.5, read_limit=32768)
+            if res["tcp_connected"]:
                 ip_reachable_count += 1
+            if res["ok"]:
+                http_reachable_count += 1
+            if res["stall_16k"]:
+                stall_detected = True
         self.results["ip_routing_open"] = (ip_reachable_count > 0)
         self.results["reachable_ips_ratio"] = f"{ip_reachable_count}/{len(BLOCKED_TARGETS)}"
-        logger.info(f"Диагностика маршрутизации IP: {self.results['reachable_ips_ratio']} доступно")
+        self.results["http_reachable_ratio"] = f"{http_reachable_count}/{len(BLOCKED_TARGETS)}"
+        self.results["blocked_http_ok"] = (http_reachable_count > 0)
+        self.results["stall_16kb_detected"] = stall_detected
+        logger.info(
+            f"Диагностика внешних целей: TCP={self.results['reachable_ips_ratio']}, "
+            f"HTTP={self.results['http_reachable_ratio']}, stall_16k={stall_detected}"
+        )
 
         dns_poisoned, dns_poison_info = check_dns_poisoning(BLOCKED_TARGETS[0]["host"])
         self.results["dns_poisoning"] = dns_poisoned
         self.results["dns_poisoning_details"] = dns_poison_info
-        self.results["stall_16kb_detected"] = False
         logger.info(f"Диагностика системного DNS/НСДИ: poisoned={dns_poisoned} ({dns_poison_info})")
 
-        # Проверка реакции L7 на YouTube IP
+        # Различение L7 белого списка и обычного blacklist DPI при открытом TCP и отказе HTTP
         sample = BLOCKED_TARGETS[0]
         probe_ip = resolved_sample_ip or sample["ip"]
-        blocked_ok, white_ok = check_sni_behavior(probe_ip, sample["host"], active_whitelisted_sni)
+        if ip_reachable_count > 0 and http_reachable_count == 0:
+            blocked_ok, white_ok = check_sni_behavior(probe_ip, sample["host"], active_whitelisted_sni)
+        else:
+            blocked_ok = (http_reachable_count > 0)
+            white_ok = whitelisted_ok
         self.results["blocked_sni_passes"] = blocked_ok
         self.results["whitelisted_sni_passes"] = white_ok
-        logger.info(f"Диагностика L7 SNI: blocked_sni={blocked_ok}, whitelisted_sni={white_ok}")
-        if blocked_ok:
-            self.results["stall_16kb_detected"] = check_16kb_stall(probe_ip, sample["host"])
+        logger.info(f"Диагностика L7 SNI/HTTP: blocked={blocked_ok}, whitelisted={white_ok}")
 
         # -------------------------------------------------------------
         # КЛАССИФИКАЦИЯ И ВЫБОР РЕЖИМА
@@ -397,9 +463,13 @@ class NetworkDetector:
                 "tls_record_frag": True,
                 "tcp_split": True,
             }
-        elif not blocked_ok:
+        elif not blocked_ok or stall_detected:
             mode = "BLACKLIST_DPI"
-            summary = "Стандартный черный список DPI (РКН / блокировка отдельных доменов: Discord, YouTube)"
+            summary = (
+                "Обнаружен обрыв передачи 16 КБ stall на HTTP/HTTPS"
+                if stall_detected and blocked_ok
+                else "Стандартный черный список DPI (РКН / блокировка отдельных доменов: Discord, YouTube)"
+            )
             profile_overrides = {
                 "tls_record_frag": True,
                 "tcp_split": True,
@@ -451,6 +521,9 @@ class NetworkDetector:
         print(f"      * Перехват оператора:      {tether_status}")
         print(f"  [2] Белый список vs Доступ в мир:")
         print(f"      * Внешняя IP маршрутизация: {ip_status}")
+        print(f"      * HTTP-проверка целей:      \033[93m{self.results.get('http_reachable_ratio', '—')}\033[0m")
+        stall_str = "\033[91mОБНАРУЖЕН\033[0m" if self.results.get("stall_16kb_detected") else "\033[92mНЕТ\033[0m"
+        print(f"      * 16 КБ stall (HTTP):       {stall_str}")
         print(f"      * Внешний DNS (UDP 53):     {dns_status}")
         print(f"      * Активный белый SNI:       \033[92m{sni_chosen}\033[0m")
         print(f"  [3] Сетевой диагноз:           \033[1;93m{summary}\033[0m")

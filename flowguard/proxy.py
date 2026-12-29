@@ -570,6 +570,19 @@ _RECENT_DISCORD_IPS = ThreadSafeBoundedCache(maxsize=256, default_ttl=30.0)
 
 _SOCKET_META = ThreadSafeBoundedCache(maxsize=2048)
 
+def _peer_ip_or_fallback(sock: socket.socket, fallback: str) -> str:
+    """Возвращает реальный IP пира из сокета, если fallback содержит имя хоста вместо IP."""
+    if fallback and is_plain_ip(fallback):
+        return fallback
+    try:
+        peer = sock.getpeername()
+        if peer and peer[0] and is_plain_ip(peer[0]):
+            return str(peer[0])
+    except OSError:
+        pass
+    return fallback
+
+
 def _set_socket_meta(sock: socket.socket, target_ip: str, connect_rtt: float) -> None:
     """Сохраняет метаданные подключения (IP, RTT) для сокета в потокобезопасный ограниченный кэш."""
     try:
@@ -798,9 +811,23 @@ class DPIBypassProxy:
         self.bytes_rx = 0
         self.auto_guardian = None
         self._protocol_anomaly_last_log: Dict[Tuple[str, int], float] = {}
+        self._self_check_active = False
+        self._last_winws_tcp_active: Optional[bool] = None
+        self._winws_fallback_active = False
 
     def _log_protocol_anomaly(self, reason: str, first_byte: int = -1, raw_len: int = 0) -> None:
         """Логирует протокольные аномалии клиентов с троттлингом 60 с на (reason, first_byte)."""
+        if (
+            getattr(self, "_self_check_active", False)
+            and reason == "unexpected_binary_prefix"
+            and first_byte == 0x16
+            and raw_len == 10
+        ):
+            logger.debug(
+                "[Протокол] Пропущена тестовая бинарная проба SelfCheck (0x16, %d Б)",
+                raw_len,
+            )
+            return
         key = (reason, first_byte)
         now = time.monotonic()
         with self._lock:
@@ -855,15 +882,20 @@ class DPIBypassProxy:
         try:
             drop_timeout = min(timeout, 1.0)
             t0 = time.monotonic()
-            with socket.create_connection(("127.0.0.1", port), timeout=drop_timeout) as s:
-                s.settimeout(drop_timeout)
-                s.sendall(b"\x16\x03\x01\x00\x05probe")
-                data = s.recv(64)
-                elapsed = time.monotonic() - t0
-                if data:
-                    errors.append(f"binary prefix drop: ожидался EOF, получено {data!r}")
-                elif elapsed > drop_timeout:
-                    errors.append(f"binary prefix drop: слишком долго ({elapsed:.2f} с)")
+            self._self_check_active = True
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=drop_timeout) as s:
+                    s.settimeout(drop_timeout)
+                    s.sendall(b"\x16\x03\x01\x00\x05probe")
+                    data = s.recv(64)
+                    elapsed = time.monotonic() - t0
+                    if data:
+                        errors.append(f"binary prefix drop: ожидался EOF, получено {data!r}")
+                    elif elapsed > drop_timeout:
+                        errors.append(f"binary prefix drop: слишком долго ({elapsed:.2f} с)")
+                time.sleep(0.05)
+            finally:
+                self._self_check_active = False
         except Exception as exc:
             errors.append(f"binary prefix drop: {exc}")
 
@@ -2291,9 +2323,10 @@ class DPIBypassProxy:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 t_conn = time.time()
                 s.connect((primary_ip, port))
-                _set_socket_meta(s, primary_ip, max(0.001, time.time() - t_conn))
+                resolved_primary_ip = _peer_ip_or_fallback(s, primary_ip)
+                _set_socket_meta(s, resolved_primary_ip, max(0.001, time.time() - t_conn))
                 if is_discord_host(host):
-                    _RECENT_DISCORD_IPS.set(primary_ip, time.time())
+                    _RECENT_DISCORD_IPS.set(resolved_primary_ip, time.time())
                 return s
             except Exception:
                 if s:
@@ -2389,9 +2422,10 @@ class DPIBypassProxy:
                 if err == 0:
                     s.setblocking(True)
                     s.settimeout(self.timeout)
-                    _set_socket_meta(s, target_ip, max(0.001, time.time() - t_conn))
+                    resolved_target_ip = _peer_ip_or_fallback(s, target_ip)
+                    _set_socket_meta(s, resolved_target_ip, max(0.001, time.time() - t_conn))
                     if is_discord_host(host):
-                        _RECENT_DISCORD_IPS.set(target_ip, time.time())
+                        _RECENT_DISCORD_IPS.set(resolved_target_ip, time.time())
                     for other in connecting:
                         try:
                             other.close()
@@ -2728,9 +2762,20 @@ class DPIBypassProxy:
         # чтобы не ломать детектор tls_client_hello в winws2 двойным десинком.
         # Если zapret сайт не пробил, Fast-Fallback переходит к user-space обходу Flowery.
         try:
-            winws_tcp = is_winws_tcp_filtering_active(strict=True)
+            winws_tcp = bool(is_winws_tcp_filtering_active(strict=True))
         except Exception:
             winws_tcp = False
+        prev_winws = getattr(self, "_last_winws_tcp_active", None)
+        if prev_winws is True and not winws_tcp:
+            self._winws_fallback_active = True
+            logger.warning(
+                "[Режим] Пакетный движок winws2 TCP стал недоступен — "
+                "переключение на user-space стратегии (combo_tlsrec_tcpsplit)"
+            )
+        elif prev_winws is False and winws_tcp:
+            self._winws_fallback_active = False
+            logger.info("[Режим] Пакетный движок winws2 TCP снова активен")
+        self._last_winws_tcp_active = winws_tcp
         if winws_tcp:
             target_sock.sendall(data)
             return "direct", sni_name
@@ -2749,6 +2794,13 @@ class DPIBypassProxy:
                 ip=ip,
                 is_whitelisted=is_whitelisted
             )
+            if (
+                getattr(self, "_winws_fallback_active", False)
+                and strategy == "direct"
+                and (is_whitelisted or is_youtube or is_discord)
+                and not (is_gaming_host(sni_name) or is_telegram_host(sni_name))
+            ):
+                strategy = self.strategy_engine.allowed_strategy("combo_tlsrec_tcpsplit")
         strategy = self._strategy_after_stall(sni_name, target_port, ip, strategy)
         self._safe_execute_strategy(strategy, target_sock, data, host=sni_name)
         return strategy, sni_name
@@ -2798,15 +2850,25 @@ class DPIBypassProxy:
                 if recovered and recovered not in tried:
                     chosen = recovered
             for ip in (() if chosen else self.route_health.rank(network, host, port, candidates)):
-                if winws_tcp_active and fixed is None:
+                if winws_tcp_active and fixed is None and (ip, "direct") not in tried:
                     selected = "direct"
+                elif fixed is not None:
+                    excluded = {method for address, method in tried if address == ip}
+                    selected = self._strategy_after_stall(host, port, ip, fixed, excluded)
+                    selected = self.strategy_engine.allowed_strategy(selected)
                 else:
-                    selected = fixed or self.strategy_engine.select_strategy(
+                    selected = self.strategy_engine.select_strategy(
                         host, ip=ip, is_discord=is_discord_host(host),
                         is_youtube=is_google_or_youtube_host(host))
                     excluded = {method for address, method in tried if address == ip}
                     selected = self._strategy_after_stall(host, port, ip, selected, excluded)
                     selected = self.strategy_engine.allowed_strategy(selected)
+                    if selected in excluded:
+                        selected = self.strategy_engine.allowed_strategy(
+                            self.strategy_engine.get_fallback_strategy(
+                                host, failed_strategy=selected, failed_strategies=excluded,
+                                ip=ip, is_discord=is_discord_host(host),
+                                is_youtube=is_google_or_youtube_host(host)))
                 if (ip, selected) not in tried:
                     chosen = ip, selected
                     break

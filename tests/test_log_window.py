@@ -124,3 +124,27 @@ class LogWindowTests(unittest.TestCase):
                 patch.object(log_viewer.sys, 'platform', 'win32'), \
                 patch('subprocess.Popen', side_effect=OSError('blocked')):
             self.assertFalse(log_viewer.open_log_window(str(self.path)))
+
+    def test_colorize_log_line_uses_distinct_colors_per_level_and_continues_traceback(self):
+        samples = {
+            'DEBUG': '2026-12-29 11:00:00.100 [DEBUG] [MainThread] [conn=-] Flowery.Proxy: debug line\n',
+            'INFO': '2026-12-29 11:00:01.100 [INFO] [MainThread] [conn=-] Flowery.PacketEngine: started\n',
+            'WARNING': '2026-12-29 11:00:02.100 [WARNING] [MainThread] [conn=-] Flowery.QUIC: failed\n',
+            'ERROR': '2026-12-29 11:00:03.100 [ERROR] [MainThread] [conn=-] Flowery.TGWSProxy: timeout\n',
+            'CRITICAL': '2026-12-29 11:00:04.100 [CRITICAL] [MainThread] [conn=-] Flowery: crash\n',
+        }
+        badge_colors = set()
+        for level, line in samples.items():
+            colored, active = log_viewer.colorize_log_line(line, enable_color=True)
+            self.assertEqual(active, level)
+            self.assertIn(log_viewer.LEVEL_STYLES[level][0], colored)
+            self.assertTrue(colored.endswith('\033[0m\n'))
+            badge_colors.add(log_viewer.LEVEL_STYLES[level][0])
+        self.assertEqual(len(badge_colors), 5)
+
+        cont, active = log_viewer.colorize_log_line('  Traceback line\n', enable_color=True, active_level='ERROR')
+        self.assertEqual(active, 'ERROR')
+        self.assertTrue(cont.startswith(log_viewer.LEVEL_STYLES['ERROR'][1]))
+
+        plain, _ = log_viewer.colorize_log_line(samples['ERROR'], enable_color=False)
+        self.assertEqual(plain, samples['ERROR'])

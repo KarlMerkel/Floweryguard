@@ -25,6 +25,8 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "host": "127.0.0.1",
         "port": 8118,
         "auto_system_proxy": True,
+        "auto_configure_firefox": True,
+        "firefox_disable_ech": False,
         "proxy_discord": True,
         "discord_voice_udp": True,
         "proxy_youtube": True,
@@ -245,6 +247,14 @@ class Config:
     @property
     def auto_system_proxy(self) -> bool:
         return self.get_bool("proxy", "auto_system_proxy")
+
+    @property
+    def auto_configure_firefox(self) -> bool:
+        return self.get_bool("proxy", "auto_configure_firefox")
+
+    @property
+    def firefox_disable_ech(self) -> bool:
+        return self.get_bool("proxy", "firefox_disable_ech")
 
     @property
     def proxy_discord(self) -> bool:

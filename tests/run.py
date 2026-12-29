@@ -25,9 +25,13 @@ def run_worker(integration, pattern):
             command = args[1]
             words = [str(word).lower() for word in command] if isinstance(command, (list, tuple)) else str(command).lower().split()
             executable = Path(str(args[0])).name.lower()
-            mutating = (executable in ('taskkill', 'taskkill.exe') or
-                        executable in ('netsh', 'netsh.exe', 'reg', 'reg.exe', 'sc', 'sc.exe') and
-                        bool(set(words) & {'set', 'add', 'delete', 'stop', 'start'}))
+            mutating = (
+                executable in ('taskkill', 'taskkill.exe')
+                or (executable in ('netsh', 'netsh.exe', 'reg', 'reg.exe', 'sc', 'sc.exe')
+                    and bool(set(words) & {'set', 'add', 'delete', 'stop', 'start'}))
+                or (executable in ('powershell', 'powershell.exe', 'pwsh', 'pwsh.exe')
+                    and any(tok in ' '.join(words) for tok in ('stop-process', 'kill(', '.terminate(')))
+            )
             if mutating:
                 message = f"Системная запись без подмены в тесте: {executable}"
                 blocked.append(message)

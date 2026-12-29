@@ -1,15 +1,17 @@
-# Flowery (Glue) 1.4.1
+# Flowery (Glue) 1.4.2
 
 Flowery — инструмент для **Windows x64 и Linux x64**, который помогает открывать сайты и сервисы при ограничениях DPI или мобильного тетеринга. Объединяет пакетный движок **Zapret 2** (`winws2.exe` / `nfqws2` + Lua), автономный **`AutoGuardian` (`/24`)**, локальный HTTP/HTTPS-прокси с DoH и встроенный **Telegram WebSocket-прокси**.
 
-**Последний выпуск: [Flowery 1.4.1](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.1)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
+**Последний выпуск: [Flowery 1.4.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.2)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
 
-## Что нового в 1.4.1 (багфикс)
+## Что нового в 1.4.2 (багфикс)
 
-- **Автономный `AutoGuardian` (`/24`) и `FLOWERY_DEFAULT_STRATEGY`:** автоматическое переключение деградировавших подсетей с фейковых слотов на безфейковые (`2 → 3 → 6 → 4`), мягкая перезагрузка сидов `winws2`/`nfqws2` и общий базовый слот для новых подсетей.
-- **Исправлены остановки YouTube на внешних GGC:** добавлен 6-й безфейковый слот `multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=flowery_tls`, поднят порог подтверждения `--in-range=-s16384` / `inseq=16384`.
-- **Точечный перехват TCP (`--hostlist` + `--hostlist-auto`):** `winws2`/`nfqws2` больше не вмешивается в незаблокированные игры и сторонние приложения; в `ProxyOverride` добавлен `epicgames.dev`.
-- **Стабильность соединений и служб:** устранены ложные 15-секундные обрывы `idle_timeout` (`stall_window`), добавлен экспоненциальный backoff и память рабочего IP в `TG WS Proxy`, устранён двойной запуск восстановления после сна в `PowerWatchdog`, удалён дублирующий каталог `Flowery_Release/Floweryguard`.
+- **Точный `AutoGuardian` по `winws2` hostlist:** наблюдение ограничено `winws2_hostlist.txt` + `winws2_auto_hostlist.txt` (с учётом `exclude.txt`) по границам имени домена; `winws2_hostlist.txt` создаётся лениво при реальном запуске движка.
+- **Надёжный `reload_seeds()` и `PowerWatchdog`:** общий `RLock`, ожидание завершения `winws2.exe` перед перезапуском, `try/except` в цикле мониторинга, защита от ложного срабатывания во время `_reloading`, сброс счётчика перезапусков после `600 с` стабильной работы.
+- **Fallback при падении `winws2` и тихий `SelfCheck`:** мгновенное переключение заблокированных доменов с `direct` на `combo_tlsrec_tcpsplit` при недоступности `winws2 TCP` (без порчи `strategy_scores.json`); локальная самопроверка не пишет ложный `WARNING`.
+- **HTTP/HTTPS-пробы и калибровка:** `calibration.py`, `detector.py`, `strategy_synthesizer.py` и `tester.py` проверяют реальный HTTP-статус, `64 КБ` чтения и `HTTP 16KB stall` (`--in-range=-s16384`).
+- **Автонастройка Mozilla Firefox без ручного вмешательства:** при запуске Flowery обратимо применяет официальный `policies.json` (`Proxy.Mode = "system"` на Windows / GNOME, `manual` на Linux без GNOME), не трогая `prefs.js`, и полностью откатывает его при выходе и `--clean` (`[proxy] auto_configure_firefox = true`).
+- **Улучшенная ротация `winws2`/`nfqws2` и `RouteRecovery`:** добавлен 7-й слот `hostfakesplit:tcp_ts`, увеличена параллельность `ProbeScheduler(max_active=4)`, исправлен переход с `"direct"` в `_continue_tls_selection()` и запись реального `getpeername()[0]` вместо строки домена.
 
 Подробные заметки и честные ограничения — в [RELEASE_NOTES.md](packaging/RELEASE_NOTES.md).
 
@@ -17,19 +19,19 @@ Flowery — инструмент для **Windows x64 и Linux x64**, котор
 
 ### Windows x64
 
-1. Скачайте **`Flowery-v1.4.1-windows-x64.zip`** со страницы [выпуска 1.4.1](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.1).
+1. Скачайте **`Flowery-v1.4.2-windows-x64.zip`** со страницы [выпуска 1.4.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.2).
 2. Распакуйте в отдельную папку, доступную для записи (папка `zapret_bin/` должна оставаться рядом с `Flowery.exe`).
 3. Запустите `start.bat` и подтвердите запрос прав администратора.
 4. Для штатного выхода используйте пункт `0` или `Ctrl+C` — приложение остановит `winws2.exe` и восстановит системные настройки.
 
 ### Linux x64
 
-1. Скачайте **`Flowery-v1.4.1-linux-x64.tar.gz`** со страницы [выпуска 1.4.1](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.1).
+1. Скачайте **`Flowery-v1.4.2-linux-x64.tar.gz`** со страницы [выпуска 1.4.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.2).
 2. Распакуйте и запустите от имени root:
 
 ```bash
-tar -xzf Flowery-v1.4.1-linux-x64.tar.gz
-cd Flowery-v1.4.1-linux-x64
+tar -xzf Flowery-v1.4.2-linux-x64.tar.gz
+cd Flowery-v1.4.2-linux-x64
 sudo ./start.sh
 ```
 
@@ -57,7 +59,7 @@ sudo ./start.sh
 ```bash
 git clone https://github.com/KarlMerkel/Floweryguard.git
 cd Floweryguard
-git checkout v1.4.1
+git checkout v1.4.2
 python3 flowguard/main.py
 ```
 
@@ -88,21 +90,21 @@ python -m pip install PyInstaller==6.22.3
 python build_local.py
 
 # Подготовка и проверка ZIP-архивов
-python prepare_release.py --exe dist/Flowery-v1.4.1-portable/Flowery.exe
+python prepare_release.py --exe dist/Flowery-v1.4.2-portable/Flowery.exe
 ```
 
 Сборка Linux x64 выполняется автоматически через [.github/workflows/build-linux.yml](.github/workflows/build-linux.yml) на `ubuntu-latest`.
 
 ## Проверка загрузки
 
-Сверяйте SHA-256 архивов с `SHA256SUMS.txt` и `Flowery-v1.4.1-linux-x64.tar.gz.sha256` на странице выпуска:
+Сверяйте SHA-256 архивов с `SHA256SUMS.txt` и `Flowery-v1.4.2-linux-x64.tar.gz.sha256` на странице выпуска:
 
 ```powershell
-Get-FileHash .\Flowery-v1.4.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Flowery-v1.4.2-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-sha256sum -c Flowery-v1.4.1-linux-x64.tar.gz.sha256
+sha256sum -c Flowery-v1.4.2-linux-x64.tar.gz.sha256
 ```
 
 Загружайте программу только из [официального репозитория](https://github.com/KarlMerkel/Floweryguard).

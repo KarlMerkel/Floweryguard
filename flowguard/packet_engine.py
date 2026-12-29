@@ -367,9 +367,12 @@ class PacketEngine:
         udp_filter: Optional[str] = None,
         udp_voice_mode: str = "blob",
         enable_quic_desync: bool = False,
+        block_quic_windivert: bool = False,
         hostlist_file: Optional[str] = None,
         auto_hostlist_file: Optional[str] = None,
         hostlist_exclude_file: Optional[str] = None,
+        hostlist_source_path: Optional[str] = None,
+        seeds_lua_path: Optional[str] = None,
     ):
         base_dir = get_app_base_dir()
         candidate = os.path.join(base_dir, "zapret_bin")
@@ -407,10 +410,15 @@ class PacketEngine:
         self.udp_filter = udp_filter
         self.udp_voice_mode = udp_voice_mode or "blob"
         self.enable_quic_desync = bool(enable_quic_desync)
+        self.block_quic_windivert = bool(block_quic_windivert)
         self.hostlist_file = hostlist_file
         self.auto_hostlist_file = auto_hostlist_file
         self.hostlist_exclude_file = hostlist_exclude_file
+        self.hostlist_source_path = hostlist_source_path
+        self.seeds_lua_path = seeds_lua_path
 
+        self._lifecycle_lock = threading.RLock()
+        self._reloading = False
         self.process: Optional[subprocess.Popen] = None
         self.managed_by_us = False
         self._stderr_handle = None
@@ -483,6 +491,7 @@ class PacketEngine:
         tcp_ttl: Optional[int] = None,
         split_seqovl: Optional[int] = None,
         udp_voice_mode: Optional[str] = None,
+        block_quic_windivert: Optional[bool] = None,
     ) -> bool:
         """Применяет параметры профиля; перезапускает winws2 только при реальном изменении аргументов."""
         prev_args = self._last_args if self._last_args is not None else self.build_args()
@@ -500,6 +509,8 @@ class PacketEngine:
             self.split_seqovl = split_seqovl
         if udp_voice_mode is not None:
             self.udp_voice_mode = udp_voice_mode
+        if block_quic_windivert is not None:
+            self.block_quic_windivert = bool(block_quic_windivert)
         new_args = self.build_args()
         if new_args == prev_args:
             return False
@@ -666,6 +677,7 @@ class PacketEngine:
         udp_filter: Optional[str] = None,
         udp_voice_mode: Optional[str] = None,
         enable_quic_desync: Optional[bool] = None,
+        block_quic_windivert: Optional[bool] = None,
         hostlist_file: Optional[str] = None,
         auto_hostlist_file: Optional[str] = None,
         hostlist_exclude_file: Optional[str] = None,
@@ -683,12 +695,20 @@ class PacketEngine:
         effective_tcp_ttl = self.tcp_ttl if tcp_ttl is None else tcp_ttl
         effective_udp_mode = (udp_voice_mode or self.udp_voice_mode or "blob").lower()
         effective_quic = self.enable_quic_desync if enable_quic_desync is None else bool(enable_quic_desync)
+        effective_block_quic_wd = (
+            getattr(self, "block_quic_windivert", False)
+            if block_quic_windivert is None
+            else bool(block_quic_windivert)
+        )
         effective_hostlist = self.hostlist_file if hostlist_file is None else hostlist_file
         effective_auto_hostlist = self.auto_hostlist_file if auto_hostlist_file is None else auto_hostlist_file
         effective_hostlist_exclude = self.hostlist_exclude_file if hostlist_exclude_file is None else hostlist_exclude_file
         quic_filter = os.path.join(self.filter_dir, "windivert_part.quic_initial_ietf.txt")
         quic_blob = os.path.join(self.bin_dir, "quic_initial_www_google_com.bin")
-        quic_enabled = bool(effective_quic and os.path.exists(quic_filter) and os.path.exists(quic_blob))
+        quic_drop_enabled = bool(effective_block_quic_wd and os.path.exists(quic_filter))
+        quic_enabled = bool(
+            effective_quic and not quic_drop_enabled and os.path.exists(quic_filter) and os.path.exists(quic_blob)
+        )
         has_quic_blob = os.path.exists(quic_blob)
 
         effective_udp_filter = (
@@ -714,7 +734,7 @@ class PacketEngine:
         else:
             args.append(f"--wf-udp={effective_udp_filter}")
 
-        if quic_enabled:
+        if quic_enabled or quic_drop_enabled:
             args.append(f"--wf-raw-part=@{quic_filter}")
 
         if enable_tcp_profile:
@@ -725,7 +745,7 @@ class PacketEngine:
         # 2. Инициализация Lua и блобов (имя flowery_discord_udp — маркер очистки Flowery).
         memory_lua = os.path.join(self.lua_dir, "flowery-memory.lua")
         bundled_seeds_lua = os.path.join(self.lua_dir, "flowery-seeds.lua")
-        user_seeds_lua = os.path.join(get_app_base_dir(), "flowery-seeds.lua")
+        user_seeds_lua = self.seeds_lua_path or os.path.join(get_app_base_dir(), "flowery-seeds.lua")
         seeds_lua = user_seeds_lua if os.path.exists(user_seeds_lua) else bundled_seeds_lua
         use_memory_orch = os.path.exists(memory_lua)
 
@@ -776,7 +796,18 @@ class PacketEngine:
             f"--lua-desync=fake:{':'.join(stun_opts)}",
         ])
 
-        if quic_enabled:
+        if quic_drop_enabled:
+            # Резервная блокировка QUIC (UDP 443) при недоступном Windows Firewall:
+            # фильтр ограничен портом 443 и сигнатурой RFC 9000 QUIC Initial (>=256 Б),
+            # поэтому игры, Steam, Discord Voice и STUN не затрагиваются.
+            args.extend([
+                "--new",
+                "--filter-udp=443",
+                "--filter-l7=quic",
+                "--payload=quic_initial",
+                "--lua-desync=drop",
+            ])
+        elif quic_enabled:
             quic_repeats = min(6, max(2, int(effective_repeats)))
             args.extend([
                 "--new",
@@ -809,6 +840,8 @@ class PacketEngine:
             hostfake_opts = ["midhost=midsld", f"repeats={hostfake_repeats}"] + tcp_fool + ["strategy=5"]
             # Дополнительный безфейковый слот с перекрытием 681 Б (покрывает внешние GGC без fake/tcp_md5).
             ovl681_opts = ["pos=1,midsld", "seqovl=681", "seqovl_pattern=flowery_tls", "strategy=6"]
+            # Слот с RFC 1323 timestamp fooling (покрывает узлы, где tcp_md5/ip_autottl блокируются или не срабатывают).
+            hostfake_ts_opts = ["midhost=midsld", f"repeats={hostfake_repeats}", "tcp_ts", "strategy=7"]
             http_hostfake_opts = ["midhost=midsld", f"repeats={hostfake_repeats}"] + tcp_fool + ["strategy=1"]
             orch_name = "flowery_circular" if use_memory_orch else "circular"
             tcp_profile_args: List[str] = [
@@ -839,6 +872,7 @@ class PacketEngine:
                 f"--lua-desync=multisplit:{':'.join(split_opts)}",
                 f"--lua-desync=hostfakesplit:{':'.join(hostfake_opts)}",
                 f"--lua-desync=multisplit:{':'.join(ovl681_opts)}",
+                f"--lua-desync=hostfakesplit:{':'.join(hostfake_ts_opts)}",
                 "--payload=http_req",
                 f"--lua-desync=hostfakesplit:{':'.join(http_hostfake_opts)}",
                 "--lua-desync=multisplit:pos=host+1:strategy=2",
@@ -853,7 +887,7 @@ class PacketEngine:
             from flowguard.linux_backend import build_nfqws2_args
             tcp_allowed = str(getattr(self, "mode", "proxy")).lower() in ("packet", "hybrid")
             enable_tcp = bool((kwargs.get("tcp_desync") if kwargs.get("tcp_desync") is not None else self.tcp_desync) and tcp_allowed)
-            user_seeds = os.path.join(get_app_base_dir(), "flowery-seeds.lua")
+            user_seeds = self.seeds_lua_path or os.path.join(get_app_base_dir(), "flowery-seeds.lua")
             bundled_seeds = os.path.join(self.lua_dir, "flowery-seeds.lua")
             seeds = user_seeds if os.path.exists(user_seeds) else (bundled_seeds if os.path.exists(bundled_seeds) else None)
             return build_nfqws2_args(
@@ -875,10 +909,26 @@ class PacketEngine:
             return self.build_winws2_args(**kwargs)
         return self.build_winws_args(**kwargs)
 
+    def ensure_hostlist(self) -> Optional[str]:
+        """Лениво генерирует winws2_hostlist.txt из hostlist_source_path перед запуском движка."""
+        src = getattr(self, "hostlist_source_path", None)
+        dst = getattr(self, "hostlist_file", None)
+        if src and dst and os.path.isfile(src):
+            built = build_winws2_hostlist(src, dst)
+            if built:
+                self.hostlist_file = built
+            return built
+        return dst if (dst and os.path.isfile(dst)) else None
+
     def start(self) -> bool:
         """Запускает winws2 (Windows) или nfqws2 + nftables/iptables (Linux)."""
-        if sys.platform != "win32":
-            return self._start_linux()
+        with self._lifecycle_lock:
+            self.ensure_hostlist()
+            if sys.platform != "win32":
+                return self._start_linux()
+            return self._start_windows_unlocked()
+
+    def _start_windows_unlocked(self) -> bool:
         cleanup_orphaned_winws()
 
         if is_system_winws_running():
@@ -1046,23 +1096,43 @@ class PacketEngine:
 
     def reload_seeds(self) -> bool:
         """Безопасно перезапускает управляемый winws2/nfqws2 для применения свежего flowery-seeds.lua."""
-        if not (self.managed_by_us and self.is_running()):
-            return False
-        logger.info("[PacketEngine] Перезапуск управляемого движка для подхвата обновлённого flowery-seeds.lua")
-        self.stop()
-        return self.start()
+        with self._lifecycle_lock:
+            if not (self.managed_by_us and self.is_running()):
+                return False
+            self._reloading = True
+            try:
+                logger.info("[PacketEngine] Перезапуск управляемого движка для подхвата обновлённого flowery-seeds.lua")
+                self.stop()
+                # Даём ядру/процессу до 1.5 с полностью исчезнуть, чтобы start() не принял
+                # собственный завершающийся winws2.exe за сторонний и не сбросил managed_by_us.
+                if sys.platform == "win32":
+                    deadline = time.monotonic() + 1.5
+                    time.sleep(0.35)
+                    while is_system_winws_running() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                started = self.start()
+                if not started:
+                    logger.error("[PacketEngine] Не удалось повторно запустить движок после обновления flowery-seeds.lua")
+                return started
+            finally:
+                self._reloading = False
 
     def stop(self, force: bool = False) -> None:
         """Останавливает процесс winws/winws2, если он управлялся Flowery (или при force=True)."""
+        with self._lifecycle_lock:
+            self._stop_unlocked(force=force)
+
+    def _stop_unlocked(self, force: bool = False) -> None:
         if self.process and self.managed_by_us:
             print("  [*] Остановка фонового процесса Discord Voice (winws)...")
             try:
                 self.process.terminate()
-                self.process.wait(timeout=2)
+                self.process.wait(timeout=3)
             except Exception as e:
                 logger.debug("Terminate winws failed: %s, attempting kill", e)
                 try:
                     self.process.kill()
+                    self.process.wait(timeout=2)
                 except Exception as ke:
                     logger.debug("Kill winws failed: %s", ke)
             self.process = None

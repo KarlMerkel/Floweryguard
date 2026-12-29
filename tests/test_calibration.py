@@ -44,12 +44,12 @@ class TestStrategyCalibrator(unittest.TestCase):
         self.mock_engine = MagicMock(spec=ThompsonStrategySelector)
         self.calibrator = StrategyCalibrator(engine=self.mock_engine, max_workers=4)
 
-    @patch("Floweryguard.calibration.probe_tls_strategy")
+    @patch("Floweryguard.calibration.probe_http_strategy")
     def test_run_fast_calibration_success_flow(self, mock_probe):
         # Эмулируем: combo_tlsrec_tcpsplit всегда успешен, direct сбоит
         def fake_probe(domain, strategy, **kwargs):
             if strategy == "combo_tlsrec_tcpsplit":
-                return True, 45.0, "TLS ServerHello OK"
+                return True, 45.0, "HTTP 200 OK (64KB)"
             else:
                 return False, 120.0, "TSPU TCP RST"
 
@@ -60,6 +60,7 @@ class TestStrategyCalibrator(unittest.TestCase):
         self.assertEqual(report["mode"], "fast")
         self.assertEqual(report["total_domains"], len(FAST_CALIBRATION_DOMAINS))
         self.assertEqual(report["winning_strategy"], "combo_tlsrec_tcpsplit")
+        self.assertIn("stall_16k_count", report["ranked_strategies"][0])
 
         # Проверяем, что ML-движок вызывался для фиксации успехов и неудач с флагом is_calibration=True
         self.assertTrue(self.mock_engine.record_success.called)
@@ -69,9 +70,9 @@ class TestStrategyCalibrator(unittest.TestCase):
         self.assertTrue(last_fail_kwargs.get("is_calibration", False))
         self.assertFalse(self.mock_engine.save_scores.called)
 
-    @patch("Floweryguard.calibration.probe_tls_strategy")
+    @patch("Floweryguard.calibration.probe_http_strategy")
     def test_cancellation(self, mock_probe):
-        mock_probe.return_value = (True, 50.0, "OK")
+        mock_probe.return_value = (True, 50.0, "HTTP 200 OK (64KB)")
         self.calibrator.cancel()
         report = self.calibrator.run_calibration(mode="fast")
         # При установленном флаге отмены completed_probes должен быть 0 или минимальным
@@ -133,7 +134,7 @@ class TestStrategyCalibrator(unittest.TestCase):
         from Floweryguard.calibration import WarmUpHarvester
         harvester = WarmUpHarvester(self.mock_engine, delay_start=0.0, interval=0.01)
         with patch("Floweryguard.calibration.is_winws_tcp_filtering_active", return_value=True), \
-             patch("Floweryguard.calibration.probe_tls_strategy") as mock_probe:
+             patch("Floweryguard.calibration.probe_http_strategy") as mock_probe:
             harvester._run()
             mock_probe.assert_not_called()
 

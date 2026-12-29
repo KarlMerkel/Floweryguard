@@ -114,7 +114,7 @@ class RecoveryRoutes:
         self._evidence = evidence
         self._clock = clock
         self._lock = threading.Lock()
-        self._scheduler = ProbeScheduler(self._scheduled_probe)
+        self._scheduler = ProbeScheduler(self._scheduled_probe, max_active=4)
         self._background_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='RouteRecoveryControl')
         self._background_tasks = {}
         self._max_pending = max(1, int(max_pending))
@@ -142,6 +142,14 @@ class RecoveryRoutes:
             self._evidence.record(Observation(
                 RouteKey(network, host, port, ip, strategy), uuid.uuid4().hex,
                 'probe', result.outcome, started, time.monotonic()))
+        if result.verified and current:
+            with self._lock:
+                state = self._states.get(self._key(network, host, port))
+                if (not self._closed and state is not None
+                        and (generation is None or state['generation'] == generation)
+                        and (state['route'] is None or state['expires'] <= self._clock())):
+                    state['route'] = (ip, strategy)
+                    state['expires'] = self._clock() + 60
         logging.getLogger('Flowery.Recovery').debug(
             '[TLS-проба] %s:%s IP=%s техника=%s стадия=%s результат=%s код=%s %.3f с; '
             'полнота_HTTP=неизвестна', host, port, ip, strategy,

@@ -5,7 +5,7 @@
 - подтверждённый прогресс (>= 64 КБ) укрепляет текущий слот winws2/nfqws2 в памяти;
 - серия отказов (`silent_drop`, `post_handshake_stall`, `server_error`) на подсети /24
   автоматически переключает её на следующий рабочий слот с приоритетом безфейковых
-  стратегий (2 -> 3 -> 6 -> 4 -> 5 -> 1), обновляет `subnet_memory.json` и
+  стратегий (2 -> 3 -> 6 -> 4 -> 7 -> 5 -> 1), обновляет `subnet_memory.json` и
   `flowery-seeds.lua` и выполняет мягкую дебаунснутую перезагрузку сидов
   управляемого `winws2`/`nfqws2`.
 
@@ -13,9 +13,10 @@
 """
 
 from collections import OrderedDict
+import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from flowguard.logger import get_logger
@@ -26,11 +27,57 @@ except ImportError:
 
 logger = get_logger("AutoGuardian")
 
-CANONICAL_SLOTS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+CANONICAL_SLOTS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
 NON_FAKE_PREFERRED_SLOTS: Tuple[int, ...] = (2, 3, 6, 4)
-FAKE_SLOTS = frozenset({1, 5})
+FAKE_SLOTS = frozenset({1, 5, 7})
 FAILURE_KINDS = frozenset({"silent_drop", "post_handshake_stall", "server_error"})
 SUPPORTED_KINDS = frozenset({"progress"}) | FAILURE_KINDS
+
+
+def _normalize_host_for_match(host: Optional[str]) -> str:
+    h = str(host or "").strip().lower()
+    if h.startswith("[") and "]" in h:
+        h = h[1:h.index("]")]
+    elif h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def _read_hostlist_entries(path: str) -> Tuple[str, ...]:
+    if not path or not os.path.isfile(path):
+        return ()
+    entries: List[str] = []
+    seen = set()
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
+            for raw in f:
+                entry = raw.strip().lower()
+                if not entry or entry.startswith("#"):
+                    continue
+                while entry.startswith("*."):
+                    entry = entry[2:]
+                entry = entry.strip(".")
+                if not entry or "*" in entry or "?" in entry or entry in seen:
+                    continue
+                seen.add(entry)
+                entries.append(entry)
+    except OSError:
+        return ()
+    return tuple(entries)
+
+
+def _host_in_domain_set(host: str, domains: frozenset) -> bool:
+    if not host or not domains:
+        return False
+    if host in domains:
+        return True
+    idx = host.find(".")
+    while idx != -1:
+        parent = host[idx + 1:]
+        if parent in domains:
+            return True
+        idx = host.find(".", idx + 1)
+    return False
 
 
 class AutoGuardian:
@@ -43,6 +90,9 @@ class AutoGuardian:
         seeds_lua_path: Optional[str] = None,
         network_fp: str = "default",
         *,
+        host_filter: Optional[Callable[[str], bool]] = None,
+        hostlist_files: Optional[Sequence[str]] = None,
+        exclude_files: Optional[Sequence[str]] = None,
         window_sec: float = 120.0,
         failure_threshold: int = 2,
         subnet_cooldown_sec: float = 180.0,
@@ -57,6 +107,12 @@ class AutoGuardian:
         self.packet_engine = packet_engine
         self.seeds_lua_path = seeds_lua_path
         self.network_fp = network_fp or "default"
+        self.host_filter = host_filter
+        self.hostlist_files: Tuple[str, ...] = tuple(p for p in (hostlist_files or ()) if p)
+        self.exclude_files: Tuple[str, ...] = tuple(p for p in (exclude_files or ()) if p)
+        self._hostlist_cache_key: Optional[Tuple[Any, ...]] = None
+        self._cached_include_domains: frozenset = frozenset()
+        self._cached_exclude_domains: frozenset = frozenset()
 
         self.window_sec = max(5.0, float(window_sec))
         self.failure_threshold = max(1, int(failure_threshold))
@@ -128,7 +184,7 @@ class AutoGuardian:
         tried = self._tried_slots.setdefault(prefix, set())
         tried.add(cur_slot)
 
-        preferred_order = (2, 3, 6, 4, 5, 1)
+        preferred_order = (2, 3, 6, 4, 7, 5, 1)
         if cur_slot in FAKE_SLOTS:
             for candidate in NON_FAKE_PREFERRED_SLOTS:
                 if candidate not in tried:
@@ -162,7 +218,9 @@ class AutoGuardian:
         return events
 
     def _recompute_default_strategy(self) -> Optional[int]:
-        if len(self._fake_failed_subnets) >= 2 and len(self._fake_confirmed_subnets) == 0:
+        failed_n = len(self._fake_failed_subnets)
+        confirmed_n = len(self._fake_confirmed_subnets)
+        if failed_n >= 2 and (confirmed_n == 0 or failed_n >= confirmed_n * 2):
             counts: Dict[int, int] = {}
             for sl in self._adapted_non_fake_slots.values():
                 if sl in NON_FAKE_PREFERRED_SLOTS:
@@ -256,6 +314,52 @@ class AutoGuardian:
         except Exception as exc:
             logger.warning("[AutoGuardian] Не удалось перезагрузить сиды winws2: %s", exc)
 
+    def reload_hostlist(self, force: bool = False) -> Tuple[frozenset, frozenset]:
+        """Загружает и кэширует домены hostlist/exclude по сигнатуре (path, mtime, size)."""
+        def _sig(paths: Tuple[str, ...]) -> Tuple[Any, ...]:
+            items: List[Any] = []
+            for p in paths:
+                try:
+                    st = os.stat(p)
+                    items.append((p, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    items.append((p, None, None))
+            return tuple(items)
+
+        key = (_sig(self.hostlist_files), _sig(self.exclude_files))
+        with self._lock:
+            if not force and key == self._hostlist_cache_key:
+                return self._cached_include_domains, self._cached_exclude_domains
+            inc: set = set()
+            for p in self.hostlist_files:
+                inc.update(_read_hostlist_entries(p))
+            exc: set = set()
+            for p in self.exclude_files:
+                exc.update(_read_hostlist_entries(p))
+            self._hostlist_cache_key = key
+            self._cached_include_domains = frozenset(inc)
+            self._cached_exclude_domains = frozenset(exc)
+            return self._cached_include_domains, self._cached_exclude_domains
+
+    def _is_host_scoped(self, host: str) -> bool:
+        """Проверяет, попадает ли хост в область наблюдения AutoGuardian (точные границы имени)."""
+        if self.host_filter is not None:
+            try:
+                return bool(self.host_filter(host))
+            except Exception:
+                return False
+        if not self.hostlist_files and not self.exclude_files:
+            return True
+        norm = _normalize_host_for_match(host)
+        if not norm:
+            return False
+        inc, exc = self.reload_hostlist()
+        if exc and _host_in_domain_set(norm, exc):
+            return False
+        if self.hostlist_files:
+            return _host_in_domain_set(norm, inc)
+        return True
+
     def on_observation(
         self,
         host: str,
@@ -267,6 +371,8 @@ class AutoGuardian:
     ) -> Optional[int]:
         """Учитывает результат соединения; при деградации /24 подсети возвращает новый слот."""
         if kind not in SUPPORTED_KINDS:
+            return None
+        if not self._is_host_scoped(host):
             return None
         prefix = ip_to_subnet_prefix(ip)
         if not prefix or not prefix.endswith(".0/24"):

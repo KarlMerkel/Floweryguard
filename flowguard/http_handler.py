@@ -185,6 +185,45 @@ def find_host_split_offset(req: bytes) -> Optional[int]:
     return value_start + (end - value_start) // 2
 
 
+def _host_matches_domains(host: str, domains: Tuple[str, ...]) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def parse_http_status_code(raw: bytes) -> int:
+    """Извлекает HTTP статус-код (100..599) из стартовой строки ответа; при ошибке возвращает 0."""
+    if not raw or not raw.startswith(b"HTTP/"):
+        return 0
+    first_line = raw.split(b"\r\n", 1)[0].split(b"\n", 1)[0]
+    parts = first_line.split()
+    if len(parts) < 2:
+        return 0
+    try:
+        code = int(parts[1])
+    except ValueError:
+        return 0
+    return code if 100 <= code <= 599 else 0
+
+
+def is_acceptable_http_probe_status(host: str, status_code: int) -> bool:
+    """Определяет, подтверждает ли HTTP-код реальный ответ целевого ресурса."""
+    if status_code <= 0:
+        return False
+    if 200 <= status_code <= 399:
+        return True
+    if status_code in (401, 403, 405):
+        return True
+    h = (host or "").strip().lower().rstrip(".")
+    if status_code == 404:
+        return h not in ("www.youtube.com", "youtube.com")
+    if status_code == 520:
+        return _host_matches_domains(
+            h,
+            ("discord.com", "discord.gg", "discord.media", "discordapp.com", "discordapp.net"),
+        )
+    return False
+
+
 __all__ = [
     "strip_proxy_connection_header",
     "is_replayable_http_request",
@@ -195,4 +234,6 @@ __all__ = [
     "build_ncsi_response",
     "rewrite_request_target",
     "find_host_split_offset",
+    "parse_http_status_code",
+    "is_acceptable_http_probe_status",
 ]

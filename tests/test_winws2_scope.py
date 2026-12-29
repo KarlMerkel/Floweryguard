@@ -235,6 +235,10 @@ class TestWinws2Scope(unittest.TestCase):
             self.assertEqual(app_auto.packet_engine.hostlist_file, expected_hl)
             self.assertEqual(app_auto.packet_engine.auto_hostlist_file, expected_ahl)
             self.assertEqual(app_auto.packet_engine.hostlist_exclude_file, ex)
+            # Ленивая генерация: FloweryApp() не должен создавать winws2_hostlist.txt до запуска движка.
+            self.assertFalse(os.path.exists(expected_hl))
+            built_hl = app_auto._ensure_winws2_hostlist()
+            self.assertEqual(built_hl, expected_hl)
             self.assertEqual(
                 open(expected_hl, "r", encoding="utf-8").read().splitlines(),
                 ["example.com", "example.org"],
@@ -244,6 +248,7 @@ class TestWinws2Scope(unittest.TestCase):
             self.assertEqual(app_only.packet_engine.hostlist_file, expected_hl)
             self.assertIsNone(app_only.packet_engine.auto_hostlist_file)
             self.assertEqual(app_only.packet_engine.hostlist_exclude_file, ex)
+            app_only._ensure_winws2_hostlist()
             only_args = app_only.packet_engine.build_winws2_args()
             self.assertIn(f"--hostlist={expected_hl}", only_args)
             self.assertFalse(any(a.startswith("--hostlist-auto") for a in only_args))

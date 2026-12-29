@@ -7,6 +7,7 @@ import time
 import urllib.request
 from typing import List, Dict, Any
 
+from flowguard.http_handler import is_acceptable_http_probe_status
 from flowguard.logger import get_logger
 
 logger = get_logger("Tester")
@@ -26,7 +27,7 @@ TEST_TARGETS = [
     {"name": "Discord Voice RTC", "host": "latency.discord.media", "port": 443},
     {"name": "Discord Status", "host": "status.discord.com", "port": 443},
     {"name": "YouTube", "host": "www.youtube.com", "port": 443},
-    {"name": "YouTube Video", "host": "rr1---sn-4g5ednks.googlevideo.com", "port": 443},
+    {"name": "YouTube Media", "host": "i.ytimg.com", "port": 443},
     {"name": "Twitter / X", "host": "x.com", "port": 443},
     {"name": "Rutracker", "host": "rutracker.org", "port": 443},
     {"name": "Cloudflare DNS", "host": "one.one.one.one", "port": 443},
@@ -61,28 +62,40 @@ def test_proxy_connection(proxy_host: str = "127.0.0.1", proxy_port: int = 8118)
             with opener.open(req, timeout=10) as resp:
                 # Заголовки HTTP 200 приходят и при зависании после первых килобайт.
                 # Читаем до 64 КиБ или конца тела; таймаут считается ошибкой загрузки.
-                resp.read(65536)
+                body = resp.read(65536)
+                bytes_received = len(body) if isinstance(body, (bytes, bytearray)) else 0
+                size_str = f"{bytes_received // 1024} КБ" if bytes_received >= 1024 else f"{bytes_received} Б"
                 elapsed = int((time.time() - start_time) * 1000)
                 code = resp.getcode()
-                status = "OK" if code in [200, 204, 301, 302] else f"HTTP {code}"
-                print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92m{status}\033[0m ({elapsed} мс)")
-                logger.info(f"Тест {name} ({host}): {status} ({elapsed}мс, HTTP {code})")
-                results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code})
+                print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92mHTTP {code}\033[0m ({size_str}, {elapsed} мс)")
+                logger.info(f"Тест {name} ({host}): HTTP {code} ({size_str}, {elapsed}мс)")
+                results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code, "bytes_received": bytes_received})
         except urllib.error.HTTPError as he:
+            bytes_received = 0
+            try:
+                if getattr(he, "fp", None) is not None and hasattr(he, "read"):
+                    body = he.read(65536)
+                    bytes_received = len(body) if isinstance(body, (bytes, bytearray)) else 0
+            except (socket.timeout, TimeoutError) as te:
+                elapsed = int((time.time() - start_time) * 1000)
+                print(f"  [\033[91m-\033[0m] {name:<20} ({host:<22}) -> \033[91mТаймаут\033[0m ({elapsed} мс)")
+                logger.warning(f"Тест {name} ({host}): таймаут чтения тела HTTP {he.code} — {te} ({elapsed}мс)")
+                results.append({"name": name, "host": host, "status": False, "latency": elapsed, "code": he.code, "error": str(te)})
+                continue
+            except Exception as read_exc:
+                logger.debug(f"Тест {name} ({host}): ошибка чтения тела HTTP {he.code}: {read_exc}")
             elapsed = int((time.time() - start_time) * 1000)
             code = he.code
-            # Для WebSocket и CDN шлюзов Discord коды 401, 403, 520 (и 404 для Discord CDN) означают успешный TLS handshake.
-            # Для www.youtube.com код 404 НЕ является успехом (указывает на ошибочный GGC IP или сбой).
-            is_discord_target = "discord" in host or host.endswith(".media")
-            is_tls_ok_code = code in [401, 403, 520] or (code == 404 and is_discord_target and host not in ("www.youtube.com", "youtube.com"))
-            if is_tls_ok_code:
-                print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92mTLS OK (HTTP {code})\033[0m ({elapsed} мс)")
-                logger.info(f"Тест {name} ({host}): TLS OK ({elapsed}мс, HTTP {code})")
-                results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code})
+            size_str = f"{bytes_received // 1024} КБ" if bytes_received >= 1024 else f"{bytes_received} Б"
+            is_ok = is_acceptable_http_probe_status(host, code)
+            if is_ok:
+                print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92mHTTP {code}\033[0m ({size_str}, {elapsed} мс)")
+                logger.info(f"Тест {name} ({host}): HTTP {code} ({size_str}, {elapsed}мс)")
+                results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code, "bytes_received": bytes_received})
             else:
-                print(f"  [\033[91m-\033[0m] {name:<20} ({host:<22}) -> \033[91mHTTP {code}\033[0m ({elapsed} мс)")
-                logger.warning(f"Тест {name} ({host}): HTTP {code} ({elapsed}мс)")
-                results.append({"name": name, "host": host, "status": False, "latency": elapsed, "code": code})
+                print(f"  [\033[91m-\033[0m] {name:<20} ({host:<22}) -> \033[91mHTTP {code}\033[0m ({size_str}, {elapsed} мс)")
+                logger.warning(f"Тест {name} ({host}): HTTP {code} ({size_str}, {elapsed}мс)")
+                results.append({"name": name, "host": host, "status": False, "latency": elapsed, "code": code, "bytes_received": bytes_received})
         except Exception as e:
             elapsed = int((time.time() - start_time) * 1000)
             err_msg = str(e)

@@ -29,7 +29,7 @@ try:
 except Exception:
     pass
 import subprocess
-from typing import Any, List
+from typing import Any, List, Optional
 
 class StderrToLogger:
     """Перенаправляет поток stderr в файл логов сессии в Документах,
@@ -338,6 +338,7 @@ atexit.register(release_single_instance_mutex)
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from flowguard import __version__
 from flowguard.config import Config, load_whitelist_domains, get_app_base_dir
 from flowguard.ttl_fix import TTLManager, MTUManager, is_admin, check_admin_or_elevate
 from flowguard.system_proxy import SystemProxyManager, build_proxy_override
@@ -514,7 +515,7 @@ FLOWEY_ART = [
 
 FLOWERY_BANNER = (
     "\033[1;95m  ╔══════════════════════════════════════════════════════════════════════════════╗\033[0m\n"
-    "\033[1;95m  ║   \033[1;93m✿ FLOWERY (GLUE) v1.4.0\033[1;95m — Высокоэффективный обход DPI для Windows         ║\033[0m\n"
+    f"\033[1;95m  ║   \033[1;93m✿ FLOWERY (GLUE) v{__version__}\033[1;95m — Высокоэффективный обход DPI для Windows         ║\033[0m\n"
     "\033[1;95m  ║   \033[90mYouTube 4K • Discord Voice & Экран • Сетевые онлайн-игры (Steam, P2P)\033[1;95m     ║\033[0m\n"
     "\033[1;95m  ╚══════════════════════════════════════════════════════════════════════════════╝\033[0m\n"
 )
@@ -545,18 +546,10 @@ class FloweryApp:
         if hasattr(self.proxy_server, "strategy_engine") and self.proxy_server.strategy_engine:
             self.proxy_server.strategy_engine.set_network_context(self.current_network_fp)
         self.detector = NetworkDetector()
-        try:
-            from flowguard.packet_engine import build_winws2_hostlist
-        except ImportError:
-            from Floweryguard.packet_engine import build_winws2_hostlist
         app_base_dir = get_app_base_dir()
         _, wl_path = load_whitelist_domains(self.config.whitelist_file)
-        hostlist_path = None
-        if wl_path:
-            hostlist_path = build_winws2_hostlist(
-                wl_path,
-                os.path.join(app_base_dir, "winws2_hostlist.txt"),
-            )
+        self._whitelist_source_path = wl_path
+        hostlist_path = os.path.join(app_base_dir, "winws2_hostlist.txt") if wl_path else None
         auto_hostlist_path = (
             os.path.join(app_base_dir, "winws2_auto_hostlist.txt")
             if not self.config.only_target_domains
@@ -580,6 +573,7 @@ class FloweryApp:
             hostlist_file=hostlist_path,
             auto_hostlist_file=auto_hostlist_path,
             hostlist_exclude_file=exclude_path,
+            hostlist_source_path=wl_path,
         )
         self.voice_helper = self.packet_engine
         try:
@@ -588,11 +582,15 @@ class FloweryApp:
         except ImportError:
             from Floweryguard.auto_guardian import AutoGuardian
             from Floweryguard.strategy_synthesizer import SubnetStrategyMemory
+        guardian_hostlists = [p for p in (hostlist_path, auto_hostlist_path) if p]
+        guardian_excludes = [exclude_path] if exclude_path else []
         self.auto_guardian = AutoGuardian(
             memory=SubnetStrategyMemory(path=os.path.join(app_base_dir, "subnet_memory.json")),
             packet_engine=self.packet_engine,
             seeds_lua_path=os.path.join(app_base_dir, "flowery-seeds.lua"),
             network_fp=self.current_network_fp or "default",
+            hostlist_files=guardian_hostlists,
+            exclude_files=guardian_excludes,
         )
         self.proxy_server.auto_guardian = self.auto_guardian
         try:
@@ -606,6 +604,11 @@ class FloweryApp:
             fallback_tcp=self.config.tg_ws_fallback_tcp,
             connect_timeout=self.config.tg_ws_connect_timeout,
         )
+        try:
+            from flowguard.firefox_helper import FirefoxPolicyManager
+        except ImportError:
+            from Floweryguard.firefox_helper import FirefoxPolicyManager
+        self.firefox_helper = FirefoxPolicyManager(backup_dir=app_base_dir)
         self.power_watchdog = PowerWatchdog(self)
         self.tray_icon = FloweryTrayIcon(
             app_name="Flowery (Glue)",
@@ -649,10 +652,7 @@ class FloweryApp:
             elif not getattr(self.config, "clamp_mss", True) and is_admin():
                 self.mtu_mgr.restore_mtu()
 
-            if self.config.block_quic and is_admin():
-                self.quic_blocker.block_quic()
-            elif not self.config.block_quic and is_admin():
-                self.quic_blocker.unblock_quic()
+            self._sync_quic_blocking(quiet=True)
 
             self.proxy_mgr.proxy_override = build_proxy_override(
                 proxy_discord=self.config.proxy_discord,
@@ -693,6 +693,9 @@ class FloweryApp:
         self.proxy_mgr.force_cleanup()
         print("  \033[92m[+]\033[0m Системный прокси Windows отключен")
         if is_admin():
+            if getattr(self, "firefox_helper", None) is not None:
+                self.firefox_helper.force_cleanup()
+                print("  \033[92m[+]\033[0m Политика прокси Firefox восстановлена")
             if self.quic_blocker.is_rule_present():
                 self.quic_blocker.unblock_quic()
                 print("  \033[92m[+]\033[0m Правило блокировки QUIC удалено из Windows Firewall")
@@ -782,10 +785,7 @@ class FloweryApp:
                         elif not self.config.fix_ttl and is_admin():
                             self.ttl_mgr.restore_ttl()
 
-                        if self.config.block_quic and is_admin():
-                            self.quic_blocker.block_quic()
-                        elif not self.config.block_quic and is_admin():
-                            self.quic_blocker.unblock_quic()
+                        self._sync_quic_blocking(quiet=True)
 
                         self.proxy_mgr.proxy_override = build_proxy_override(
                             proxy_discord=self.config.proxy_discord,
@@ -1241,7 +1241,7 @@ class FloweryApp:
         sep = "[90m" + "-" * 50 + "[0m"
 
         right_lines = [
-            "[1;97mМЕНЕДЖЕР СЛУЖБ FLOWERY v1.4.0 (GLUE)[0m",
+            f"[1;97mМЕНЕДЖЕР СЛУЖБ FLOWERY v{__version__} (GLUE)[0m",
             f"   {status_line}",
             f"   [90mПрофиль:[0m [96m{self.active_profile_name}[0m",
         ]
@@ -1392,11 +1392,7 @@ class FloweryApp:
             elif choice == "7":
                 new_val = not self.config.block_quic
                 self.apply_setting("quic", "block_quic", new_val)
-                if is_admin():
-                    if new_val:
-                        self.quic_blocker.block_quic()
-                    else:
-                        self.quic_blocker.unblock_quic()
+                self._sync_quic_blocking(quiet=False)
             elif choice == "8":
                 new_val = not self.config.proxy_discord
                 self.apply_setting("proxy", "proxy_discord", new_val)
@@ -1410,6 +1406,7 @@ class FloweryApp:
                 new_val = not self.config.discord_voice_udp
                 self.apply_setting("proxy", "discord_voice_udp", new_val)
                 if new_val:
+                    self._ensure_winws2_hostlist()
                     self.voice_helper.start()
                 else:
                     self.voice_helper.stop()
@@ -1502,7 +1499,7 @@ class FloweryApp:
         print("\033[95m" + flower.strip("\n") + "\033[0m")
         print("\033[96m" + GLUE_ASCII.strip("\n") + "\033[0m")
         indent = max(0, (min(cols, 80) - 47) // 2)
-        print("\033[1;97m" + " " * indent + "FLOWERY (GLUE) v1.4.0 — ОБХОД DPI ДЛЯ ТЕТЕРИНГА\033[0m")
+        print(f"\033[1;97m" + " " * indent + f"FLOWERY (GLUE) v{__version__} — ОБХОД DPI ДЛЯ ТЕТЕРИНГА\033[0m")
         print("\033[90m" + " " * indent + "YouTube 4K • Discord Voice & Экран • Сетевые онлайн-игры\033[0m\n")
 
     def run_status(self) -> None:
@@ -1510,11 +1507,23 @@ class FloweryApp:
         v4, v6 = self.ttl_mgr.get_current_ttl()
         admin = is_admin()
         proxy_en, proxy_srv, _ = self.proxy_mgr.get_current_settings()
-        quic_active = self.quic_blocker.is_rule_present()
+        quic_fw = self.quic_blocker.is_rule_present()
+        vh = getattr(self, "voice_helper", None)
+        quic_wd = bool(
+            vh is not None
+            and getattr(vh, "block_quic_windivert", False)
+            and getattr(vh, "managed_by_us", False)
+            and vh.is_running()
+        )
 
         admin_str = "\033[92mДА\033[0m" if admin else "\033[91mНЕТ (запустите от имени Админа)\033[0m"
         proxy_str = f"\033[92mВКЛ\033[0m ({proxy_srv})" if proxy_en else "\033[90mВЫКЛ\033[0m"
-        quic_str = "\033[92mАКТИВНА\033[0m" if quic_active else "\033[90mВЫКЛЮЧЕНА\033[0m"
+        if quic_fw:
+            quic_str = "\033[92mАКТИВНА (Firewall)\033[0m"
+        elif quic_wd:
+            quic_str = "\033[92mАКТИВНА (WinDivert)\033[0m"
+        else:
+            quic_str = "\033[90mВЫКЛЮЧЕНА\033[0m"
 
         print("\033[96m[=== ТЕКУЩИЙ СТАТУС СИСТЕМЫ ===]\033[0m")
         print(f"  - Права Администратора: {admin_str}")
@@ -1540,6 +1549,18 @@ class FloweryApp:
                 f"  - AutoGuardian (/24): \033[92mАКТИВЕН\033[0m "
                 f"(подсетей: {ag_st['tracked_subnets']}, авто-адаптаций: {ag_st['adaptations']}{ds_info})"
             )
+        ff_helper = getattr(self, "firefox_helper", None)
+        if ff_helper is not None:
+            ff_st = ff_helper.status_summary()
+            if not ff_st["installed"]:
+                ff_label = "\033[90mне найден\033[0m"
+            elif ff_st["policy_active"]:
+                ff_label = f"\033[92mполитика АКТИВНА\033[0m ({', '.join(ff_st['policy_modes'])})"
+            else:
+                ff_label = "\033[90mполитика не применена\033[0m"
+            if ff_st["profile_conflicts"]:
+                ff_label += f" \033[93m[профиль: {', '.join(ff_st['profile_conflicts'])}]\033[0m"
+            print(f"  - Firefox: {ff_label}")
         print()
 
     def run_self_check(self) -> int:
@@ -1622,6 +1643,9 @@ class FloweryApp:
             attempt("монитор сети", self.profile_mgr.stop_network_monitor)
             if self.proxy_mgr._is_active:
                 attempt("системный прокси", self.proxy_mgr.disable)
+            ff_helper = getattr(self, "firefox_helper", None)
+            if ff_helper is not None and (ff_helper.is_active or ff_helper.has_pending_restore()):
+                attempt("политика Firefox", ff_helper.disable)
             attempt("локальный прокси", self.proxy_server.stop)
             if getattr(self, "tg_ws_proxy", None) is not None:
                 attempt("Telegram WS Proxy", self.tg_ws_proxy.stop)
@@ -1699,6 +1723,80 @@ class FloweryApp:
             repeats=self.config.packet_desync_repeats,
         )
         return report, mem_path, seeds_path
+
+    def _can_use_windivert_quic_block(self) -> bool:
+        """Проверяет, доступен ли резервный сброс QUIC (UDP 443) через winws2/WinDivert."""
+        if sys.platform != "win32":
+            return False
+        if not getattr(self.config, "discord_voice_udp", False):
+            return False
+        vh = getattr(self, "voice_helper", None)
+        if vh is None or not getattr(vh, "is_v2", False):
+            return False
+        filter_dir = getattr(vh, "filter_dir", "")
+        quic_filter = os.path.join(filter_dir, "windivert_part.quic_initial_ietf.txt")
+        return os.path.isfile(quic_filter)
+
+    def _set_windivert_quic_block(self, enabled: bool) -> None:
+        vh = getattr(self, "voice_helper", None)
+        if vh is None:
+            return
+        target = bool(enabled)
+        if bool(getattr(vh, "block_quic_windivert", False)) == target:
+            return
+        if hasattr(vh, "apply_profile"):
+            vh.apply_profile(block_quic_windivert=target)
+        else:
+            vh.block_quic_windivert = target
+
+    def _sync_quic_blocking(self, quiet: bool = False, during_startup: bool = False) -> str:
+        """Включает или снимает блокировку QUIC (Firewall с резервом через WinDivert)."""
+        if not is_admin():
+            if self.config.block_quic and not quiet:
+                print("\033[90m[-] Пропуск блокировки QUIC (требуются права админа)\033[0m")
+            return "none"
+
+        if self.config.block_quic:
+            if self.quic_blocker.block_quic():
+                self._set_windivert_quic_block(False)
+                if not quiet:
+                    print("\033[92m[+] Блокировка QUIC (UDP 443) активирована (принуждение браузеров к TCP)\033[0m")
+                logger.info("[Main] QUICBlocker: правило UDP 443 активировано")
+                return "firewall"
+            if self._can_use_windivert_quic_block():
+                self._set_windivert_quic_block(True)
+                logger.info("[Main] Windows Firewall недоступен — включён резервный сброс QUIC (UDP 443) через WinDivert")
+                if not quiet and not during_startup:
+                    print("\033[92m[+] Блокировка QUIC (UDP 443) активирована через WinDivert (резерв: Firewall недоступен)\033[0m")
+                return "windivert_pending" if during_startup else "windivert"
+            self._set_windivert_quic_block(False)
+            logger.warning("[Main] Не удалось заблокировать QUIC (UDP 443): Firewall недоступен, резервный WinDivert недоступен")
+            if not quiet:
+                print("\033[93m[!] Не удалось заблокировать QUIC (UDP 443): брандмауэр Windows недоступен\033[0m")
+            return "none"
+
+        self._set_windivert_quic_block(False)
+        if self.quic_blocker.is_rule_present():
+            self.quic_blocker.unblock_quic()
+            if not quiet:
+                print("\033[92m[+] Блокировка QUIC снята (UDP 443 разблокирован)\033[0m")
+            logger.info("[Main] QUICBlocker: правило UDP 443 снято")
+        return "none"
+
+    def _ensure_winws2_hostlist(self) -> Optional[str]:
+        """Лениво формирует winws2_hostlist.txt перед запуском пакетного движка."""
+        pe = getattr(self, "packet_engine", None) or getattr(self, "voice_helper", None)
+        if pe is not None and hasattr(pe, "ensure_hostlist"):
+            return pe.ensure_hostlist()
+        try:
+            from flowguard.packet_engine import build_winws2_hostlist
+        except ImportError:
+            from Floweryguard.packet_engine import build_winws2_hostlist
+        wl_path = getattr(self, "_whitelist_source_path", None)
+        hl_path = getattr(pe, "hostlist_file", None) if pe is not None else None
+        if wl_path and hl_path and os.path.isfile(wl_path):
+            return build_winws2_hostlist(wl_path, hl_path)
+        return None
 
     def _ensure_packet_seeds(self, quiet: bool = False, max_age_seconds: float = 86400.0) -> bool:
         """Автоматически готовит flowery-seeds.lua перед запуском winws2 (без ручных флагов)."""
@@ -1823,20 +1921,8 @@ class FloweryApp:
             if overrides:
                 self.config.apply_profile(overrides)
 
-        # 2. QUIC Block
-        if self.config.block_quic:
-            if is_admin():
-                if self.quic_blocker.block_quic() and not quiet:
-                    print("\033[92m[+] Блокировка QUIC (UDP 443) активирована (принуждение браузеров к TCP)\033[0m")
-                    logger.info("[Main] QUICBlocker: правило UDP 443 активировано")
-            elif not quiet:
-                print("\033[90m[-] Пропуск блокировки QUIC (требуются права админа)\033[0m")
-        else:
-            if is_admin() and self.quic_blocker.is_rule_present():
-                self.quic_blocker.unblock_quic()
-                if not quiet:
-                    print("\033[92m[+] Блокировка QUIC снята (UDP 443 разблокирован)\033[0m")
-                    logger.info("[Main] QUICBlocker: правило UDP 443 снято")
+        # 2. QUIC Block (Windows Firewall с резервом через winws2/WinDivert при сбое брандмауэра)
+        quic_mode = self._sync_quic_blocking(quiet=quiet, during_startup=True)
 
         # 3. Безопасный DNS
         if self.config.enable_custom_dns and is_admin():
@@ -1852,11 +1938,31 @@ class FloweryApp:
         # ВАЖНО: запускается ДО прокси-сервера, чтобы winws2 успел загрузить WinDivert64.sys
         # в ядро и появиться в списке процессов до первых клиентских подключений.
         if self.config.discord_voice_udp:
+            self._ensure_winws2_hostlist()
             self._ensure_packet_seeds(quiet=quiet)
             if getattr(self, "auto_guardian", None) is not None and getattr(self.auto_guardian, "memory", None) is not None:
                 self.auto_guardian.memory.load()
             if self.voice_helper.start():
                 logger.info("[Main] VoiceHelper запущен")
+                if quic_mode == "windivert_pending":
+                    if getattr(self.voice_helper, "managed_by_us", False) and getattr(
+                        self.voice_helper, "block_quic_windivert", False
+                    ):
+                        logger.info("[Main] QUIC (UDP 443) заблокирован через WinDivert (резерв вместо Firewall)")
+                        if not quiet:
+                            print(
+                                "\033[92m[+] Блокировка QUIC (UDP 443) активирована через WinDivert "
+                                "(резерв: брандмауэр Windows недоступен)\033[0m"
+                            )
+                    else:
+                        logger.warning(
+                            "[Main] Обнаружен внешний winws/winws2 — резервная блокировка QUIC через WinDivert не применена"
+                        )
+                        if not quiet:
+                            print(
+                                "\033[93m[!] QUIC (UDP 443) не заблокирован: Firewall недоступен, "
+                                "а winws2 запущен вне Flowery\033[0m"
+                            )
                 # Даём WinDivert64.sys полностью инициализироваться в ядре перед запуском прокси
                 import time
                 time.sleep(0.8)
@@ -1864,11 +1970,14 @@ class FloweryApp:
                 logger.warning(
                     "[Main] VoiceHelper не запустился — переключение на user-space прокси без двойного ожидания"
                 )
+                if quic_mode == "windivert_pending":
+                    logger.warning("[Main] Резервная блокировка QUIC через WinDivert не активирована (winws2 не стартовал)")
                 if hasattr(self.voice_helper, "apply_profile"):
-                    self.voice_helper.apply_profile(mode="proxy", tcp_desync=False)
+                    self.voice_helper.apply_profile(mode="proxy", tcp_desync=False, block_quic_windivert=False)
                 else:
                     self.voice_helper.mode = "proxy"
                     self.voice_helper.tcp_desync = False
+                    self.voice_helper.block_quic_windivert = False
 
         # 5. Запуск прокси сервера
         self.proxy_server.start()
@@ -1893,8 +2002,10 @@ class FloweryApp:
                 print(f"\033[93m[!] Telegram WS Proxy не смог занять порт {self.tg_ws_proxy.port}\033[0m")
 
         # 6. Автоматическая привязка системного прокси
+        sys_proxy_ok = False
         if self.config.auto_system_proxy:
-            if self.proxy_mgr.enable():
+            sys_proxy_ok = bool(self.proxy_mgr.enable())
+            if sys_proxy_ok:
                 logger.info("[Main] SystemProxyManager: системный прокси включен на %s:%s", self.config.proxy_host, self.config.proxy_port)
                 if not quiet:
                     print(f"\033[92m[+] Системный прокси Windows перенаправлен на {self.config.proxy_host}:{self.config.proxy_port}\033[0m")
@@ -1910,6 +2021,25 @@ class FloweryApp:
             elif not quiet:
                 print("\033[91m[!] Не удалось установить системный прокси Windows.\033[0m")
                 logger.warning("[Main] SystemProxyManager: не удалось включить системный прокси Windows")
+
+        # 6.1. Автоматическая политика прокси для Mozilla Firefox (distribution/policies.json)
+        if self.config.auto_system_proxy and getattr(self.config, "auto_configure_firefox", True):
+            ff_helper = getattr(self, "firefox_helper", None)
+            if ff_helper is not None and is_admin():
+                ff_mode = "system" if (sys.platform == "win32" or sys_proxy_ok) else "manual"
+                ff_res = ff_helper.enable(
+                    proxy_host=self.config.proxy_host,
+                    proxy_port=self.config.proxy_port,
+                    mode=ff_mode,
+                    disable_ech=bool(getattr(self.config, "firefox_disable_ech", False)),
+                )
+                if ff_res.get("applied") and not quiet:
+                    print(f"\033[92m[+] Firefox: политика прокси ({ff_mode}) активна — ручная настройка браузера не нужна\033[0m")
+                    if ff_res.get("changed") and ff_res.get("firefox_running"):
+                        print("    \033[93m[!] Firefox уже запущен: перезапустите браузер один раз для применения policies.json\033[0m")
+                elif ff_res.get("warnings") and not quiet:
+                    for w in ff_res["warnings"]:
+                        print(f"    \033[93m[!] Firefox: {w}\033[0m")
 
         self.power_watchdog.start()
         if getattr(self, "auto_guardian", None) is not None:
