@@ -1620,8 +1620,9 @@ class DPIBypassProxy:
 
             clean_req = self._strip_proxy_connection_header(clean_req)
 
-            # Применяем HTTP Host Obfuscation, если включено
-            mod_req = self._obfuscate_http_request(clean_req, host=target_host)
+            # Запросы проверки отзыва сертификатов (OCSP/CRL) отправляем без обфускации Host
+            # и без разделения пакета, чтобы не ломать Schannel/CryptoAPI.
+            mod_req = clean_req if is_ocsp_or_crl else self._obfuscate_http_request(clean_req, host=target_host)
             strat_used = "http"
             init_resp = None
 
@@ -1636,8 +1637,15 @@ class DPIBypassProxy:
                 target_sock.sendall(mod_req)
             else:
                 evidence = getattr(self, "route_evidence", None)
-                can_split = bool(getattr(cfg, "tcp_split", False)) and not is_gaming_host(target_host)
-                strat_used = "http_split" if can_split else "http"
+                can_split = (
+                    bool(getattr(cfg, "tcp_split", False))
+                    and not is_gaming_host(target_host)
+                    and not is_ocsp_or_crl
+                )
+                # Сначала отправляем HTTP/1.1 без разрезания заголовка Host: часть CDN (в т.ч.
+                # Cloudflare) стопорит крупные ответы (~30 КБ) на разрезанных HTTP-заголовках.
+                # К http_split переходим только при реальном отказе первой попытки.
+                strat_used = "http"
                 budget_deadline = time.monotonic() + 5.0
                 tried_ips: Set[str] = set()
                 tried_pairs: Set[Tuple[Optional[str], str]] = set()
@@ -2768,10 +2776,20 @@ class DPIBypassProxy:
         prev_winws = getattr(self, "_last_winws_tcp_active", None)
         if prev_winws is True and not winws_tcp:
             self._winws_fallback_active = True
-            logger.warning(
-                "[Режим] Пакетный движок winws2 TCP стал недоступен — "
-                "переключение на user-space стратегии (combo_tlsrec_tcpsplit)"
-            )
+            vh_active = None
+            try:
+                vh_active = get_active_voice_helper()
+            except Exception:
+                vh_active = None
+            if bool(getattr(vh_active, "_reloading", False)):
+                logger.info(
+                    "[Режим] Плановый перезапуск winws2 TCP — временное переключение на user-space стратегии (combo_tlsrec_tcpsplit)"
+                )
+            else:
+                logger.warning(
+                    "[Режим] Пакетный движок winws2 TCP стал недоступен — "
+                    "переключение на user-space стратегии (combo_tlsrec_tcpsplit)"
+                )
         elif prev_winws is False and winws_tcp:
             self._winws_fallback_active = False
             logger.info("[Режим] Пакетный движок winws2 TCP снова активен")

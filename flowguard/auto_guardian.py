@@ -398,7 +398,9 @@ class AutoGuardian:
                 )
                 self._windows.pop(prefix, None)
                 self._cooldowns.pop(prefix, None)
-                self._tried_slots[prefix] = {cur_slot}
+                # Не сбрасываем историю уже провалившихся слотов при единичном progress:
+                # иначе нестабильный слот приводит к зацикливанию 2 -> 3 -> 2 вместо перехода к 6/4/7.
+                self._tried_slots.setdefault(prefix, set()).add(cur_slot)
                 if cur_slot in FAKE_SLOTS:
                     self._fake_confirmed_subnets.add(prefix)
                     self._fake_failed_subnets.discard(prefix)

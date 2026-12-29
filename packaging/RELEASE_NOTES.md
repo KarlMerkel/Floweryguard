@@ -43,6 +43,9 @@
 - В [log_viewer.py](flowguard/log_viewer.py) и встроенном живом журнале ([logger.py](flowguard/logger.py)) добавлена цветная подсветка всех типов записей (`DEBUG` серый, `INFO` зелёный/белый, `WARNING` жёлтый, `ERROR` красный, `CRITICAL` белый на красном фоне) и компонентов с поддержкой VT100 на Windows и сохранением цвета многострочных трассировок; при выводе не в терминал и при `NO_COLOR` ANSI-коды не добавляются.
 - Заголовки и баннер в [main.py](flowguard/main.py) переведены на `__version__` (`v1.4.2` вместо устаревшей строки `v1.4.0`).
 - В [log_sender.py](flowguard/log_sender.py) добавлен автоматический компактный откат отправки отчёта разработчику (`≤ 18 КБ` JSON с шапкой, ключевыми событиями `WARNING`/`ERROR`/`CRITICAL`/`AutoGuardian`/`QUIC`/`Firefox`/`SelfCheck`/`WinDivert` и хвостом журнала) при обрыве крупного `POST /report` (`RemoteDisconnected` / `TimeoutError`).
+- В [system_proxy.py](flowguard/system_proxy.py) исправлен формат IPv6 loopback в `ProxyOverride` (`[::1]` вместо голого `::1`, который вызывал `ERROR_INVALID_PARAMETER 0x80070057` в Windows `cryptnet`/`Schannel` и `curl error 35 / status -1`, в т.ч. в Helldivers 2).
+- В [proxy.py](flowguard/proxy.py) обычные HTTP/80-запросы теперь сначала идут без разрезания `Host:` (`http_split` — только при отказе, т.к. разрезанный `Host:` стопорил CRL/OCSP и ответы > 30 КБ на Cloudflare), а запросы `OCSP`/`CRL` оставляются без обфускации и split; при плановом `reload_seeds()` фоллбэк логируется как `INFO` вместо ложного `WARNING`.
+- В [auto_guardian.py](flowguard/auto_guardian.py) единичный `progress` больше не сбрасывает историю уже провалившихся слотов (устраняет зацикливание `2 → 3 → 2` вместо перехода к слоту `6`).
 
 ## Установка и обновление
 

@@ -264,6 +264,58 @@ class TestDev5Fixes(unittest.TestCase):
         self.assertEqual(self.proxy.route_health.status('wifi', 'arbitrary.example', 80, '198.51.100.1'), 'suspect')
         self.assertEqual(self.proxy._connect_target.call_count, 2)
 
+    def test_http_unsplit_first_and_ocsp_crl_kept_clean(self):
+        cfg = MagicMock()
+        cfg.ncsi_spoof = False
+        cfg.force_https = False
+        cfg.http_host_obfuscation = True
+        cfg.whitelist_spoof_sni = False
+        cfg.tcp_split = True
+        cfg.fragment_delay = 0.0
+        self.proxy.config = cfg
+
+        def run_once(raw_req, target_url):
+            browser, client = socket.socketpair()
+            upstream, server = socket.socketpair()
+            for s in (browser, client, upstream, server):
+                s.settimeout(2.0)
+                self.addCleanup(s.close)
+            _set_socket_meta(upstream, '198.51.100.5', 0.01)
+            received = bytearray()
+
+            def serve():
+                while b'\r\n\r\n' not in received:
+                    chunk = server.recv(4096)
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                server.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
+                server.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            self.proxy._connect_target = Mock(return_value=upstream)
+            self.proxy._send_http_with_split = Mock()
+            self.proxy._pipe_sockets = Mock()
+            self.proxy._handle_http_request(client, raw_req, target_url)
+            t.join(2.0)
+            return bytes(received), self.proxy._send_http_with_split.call_count, self.proxy._pipe_sockets.call_args.kwargs['strategy']
+
+        # 1. Обычный HTTP GET: сначала без http_split
+        req = b'GET http://arbitrary.example/big.bin HTTP/1.1\r\nHost: arbitrary.example\r\n\r\n'
+        sent1, split_calls1, strat1 = run_once(req, 'http://arbitrary.example/big.bin')
+        self.assertEqual(split_calls1, 0)
+        self.assertEqual(strat1, 'http')
+        self.assertIn(b'GET /big.bin HTTP/1.1', sent1)
+
+        # 2. Запрос CRL: без http_split и без искажения заголовка Host
+        crl_req = b'GET http://example.crl/test.crl HTTP/1.1\r\nHost: example.crl\r\n\r\n'
+        sent2, split_calls2, strat2 = run_once(crl_req, 'http://example.crl/test.crl')
+        self.assertEqual(split_calls2, 0)
+        self.assertEqual(strat2, 'http')
+        self.assertIn(b'Host: example.crl', sent2)
+        self.assertNotIn(b'hoSt:', sent2)
+
     def test_http_post_never_replays_on_failure(self):
         cfg = MagicMock()
         cfg.ncsi_spoof = False
