@@ -72,6 +72,48 @@ class TestLogSender(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Адрес сервера-шлюза ещё не настроен", msg)
 
+    def test_send_to_gateway_retries_compact_after_remote_disconnect(self):
+        import http.client
+        import json
+        from unittest.mock import patch
+        from flowguard.log_sender import COMPACT_GATEWAY_JSON_BYTES
+
+        sender = LogSender()
+        big_lines = [
+            "======================================================================",
+            "FLOWERY (GLUE) v1.4.2 — ДИАГНОСТИЧЕСКИЙ ОТЧЁТ",
+            "ПОСЛЕДНИЕ СОБЫТИЯ СЕССИИ (АНАЛИЗ И ОШИБКИ):",
+            "======================================================================",
+            "2026-12-29 11:00:01.000 [WARNING] [MainThread] [conn=-] Flowery.QUIC: test warning",
+        ] + [f"2026-12-29 11:01:{i % 60:02d}.000 [DEBUG] [T] [conn=-] Flowery.Proxy: line {i} " + ("x" * 120) for i in range(600)]
+        raw = "\n".join(big_lines).encode("utf-8")
+        seen_sizes = []
+        seen_bodies = []
+
+        def fake_open_url(req, timeout=12.0):
+            seen_sizes.append(len(req.data))
+            seen_bodies.append(req.data)
+            if len(seen_sizes) == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return b'{"ok": true}'
+
+        with patch.object(sender, "_open_url", side_effect=fake_open_url):
+            ok, msg = sender.send_to_gateway(
+                "https://example.workers.dev/report",
+                "Flowery_Report.txt",
+                raw,
+                caption="test",
+            )
+        self.assertTrue(ok, msg)
+        self.assertIn("компактном виде", msg)
+        self.assertEqual(len(seen_sizes), 2)
+        self.assertGreater(seen_sizes[0], COMPACT_GATEWAY_JSON_BYTES)
+        self.assertLessEqual(seen_sizes[1], COMPACT_GATEWAY_JSON_BYTES)
+        compact_obj = json.loads(seen_bodies[1].decode("utf-8"))
+        self.assertIn("[WARNING]", compact_obj["content"])
+        self.assertIn("line 599", compact_obj["content"])
+        self.assertIn("Компактная версия", compact_obj["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

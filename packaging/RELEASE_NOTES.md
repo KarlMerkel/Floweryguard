@@ -42,6 +42,7 @@
 - В [packet_engine.py](flowguard/packet_engine.py) и [main.py](flowguard/main.py) добавлен автоматический резервный сброс QUIC Initial (`windivert_part.quic_initial_ietf.txt`, `--filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=drop`) при сбое или недоступности Windows Firewall (например, ошибка `0x2` или сторонний антивирус). Игры, Steam, Discord Voice и STUN не затрагиваются; `--status` различает `АКТИВНА (Firewall)` и `АКТИВНА (WinDivert)`.
 - В [log_viewer.py](flowguard/log_viewer.py) и встроенном живом журнале ([logger.py](flowguard/logger.py)) добавлена цветная подсветка всех типов записей (`DEBUG` серый, `INFO` зелёный/белый, `WARNING` жёлтый, `ERROR` красный, `CRITICAL` белый на красном фоне) и компонентов с поддержкой VT100 на Windows и сохранением цвета многострочных трассировок; при выводе не в терминал и при `NO_COLOR` ANSI-коды не добавляются.
 - Заголовки и баннер в [main.py](flowguard/main.py) переведены на `__version__` (`v1.4.2` вместо устаревшей строки `v1.4.0`).
+- В [log_sender.py](flowguard/log_sender.py) добавлен автоматический компактный откат отправки отчёта разработчику (`≤ 18 КБ` JSON с шапкой, ключевыми событиями `WARNING`/`ERROR`/`CRITICAL`/`AutoGuardian`/`QUIC`/`Firefox`/`SelfCheck`/`WinDivert` и хвостом журнала) при обрыве крупного `POST /report` (`RemoteDisconnected` / `TimeoutError`).
 
 ## Установка и обновление
 

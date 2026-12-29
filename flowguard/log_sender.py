@@ -10,6 +10,7 @@ import ssl
 import json
 import time
 import uuid
+import http.client
 import platform
 import logging
 import urllib.request
@@ -22,6 +23,112 @@ from flowguard.quic_block import QUICBlocker
 from flowguard.system_proxy import SystemProxyManager
 
 logger = logging.getLogger("Flowery.LogSender")
+
+# Безопасный предел JSON-тела для сетей с обрывом исходящего POST на ~24–28 КБ.
+COMPACT_GATEWAY_JSON_BYTES = 18 * 1024
+_REPORT_EVENTS_MARKER = "ПОСЛЕДНИЕ СОБЫТИЯ СЕССИИ (АНАЛИЗ И ОШИБКИ):"
+_KEY_EVENT_TOKENS = (
+    "[WARNING]",
+    "[ERROR]",
+    "[CRITICAL]",
+    "AutoGuardian",
+    "приоритет адреса",
+    "QUIC",
+    "Firefox",
+    "SelfCheck",
+    "WinDivert",
+)
+
+
+def _json_payload_bytes(filename: str, caption: str, content: str) -> bytes:
+    return json.dumps(
+        {"filename": filename, "caption": caption, "content": content},
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _take_tail_lines(lines: list, max_utf8_bytes: int) -> list:
+    if max_utf8_bytes <= 0 or not lines:
+        return []
+    picked = []
+    used = 0
+    for line in reversed(lines):
+        size = len(line.encode("utf-8", errors="replace")) + 1
+        if picked and used + size > max_utf8_bytes:
+            break
+        if size > max_utf8_bytes and not picked:
+            picked.append(line[-(max_utf8_bytes // 2):])
+            break
+        picked.append(line)
+        used += size
+    picked.reverse()
+    return picked
+
+
+def build_compact_report_text(
+    full_text: str,
+    max_json_bytes: int = COMPACT_GATEWAY_JSON_BYTES,
+    filename: str = "",
+    caption: str = "",
+) -> str:
+    """Сжимает диагностический отчёт до безопасного размера JSON для сетей с обрывом выгрузки.
+
+    Сохраняет заголовок, комментарий пользователя, последние важные события (WARNING/ERROR/CRITICAL,
+    AutoGuardian, QUIC, Firefox, WinDivert, SelfCheck) и хвост журнала.
+    """
+    raw_size_kb = max(1, len(full_text.encode("utf-8", errors="replace")) // 1024)
+    if _REPORT_EVENTS_MARKER in full_text:
+        head, _, log_body = full_text.partition(_REPORT_EVENTS_MARKER)
+        header = (head + _REPORT_EVENTS_MARKER).rstrip() + "\n"
+        log_body = log_body.lstrip("=\r\n")
+    else:
+        header = ""
+        log_body = full_text
+
+    note = (
+        f"[!] Компактная версия отчёта: сеть оборвала полную выгрузку ({raw_size_kb} КБ); "
+        "сохранены ключевые события и хвост журнала.\n"
+    )
+    all_lines = log_body.splitlines()
+    key_lines = [ln for ln in all_lines if any(tok in ln for tok in _KEY_EVENT_TOKENS)]
+
+    def assemble(key_part: list, tail_part: list) -> str:
+        sections = []
+        if header:
+            sections.append(header)
+        sections.append(note)
+        if key_part:
+            sections.append("\n--- КЛЮЧЕВЫЕ СОБЫТИЯ ---\n" + "\n".join(key_part) + "\n")
+        if tail_part:
+            sections.append("\n--- ПОСЛЕДНИЕ СТРОКИ ЛОГА ---\n" + "\n".join(tail_part) + "\n")
+        return "".join(sections)
+
+    budget = max(2048, max_json_bytes - len(_json_payload_bytes(filename, caption, "")) - len(header.encode("utf-8")) - 512)
+    key_budget = int(budget * 0.4)
+    tail_budget = max(512, budget - key_budget)
+    picked_keys = _take_tail_lines(key_lines, key_budget)
+    picked_tail = _take_tail_lines(all_lines, tail_budget)
+    result = assemble(picked_keys, picked_tail)
+
+    while len(_json_payload_bytes(filename, caption, result)) > max_json_bytes and (picked_tail or picked_keys):
+        if len(picked_tail) > 1:
+            picked_tail = picked_tail[max(1, len(picked_tail) // 4):]
+        elif len(picked_keys) > 1:
+            picked_keys = picked_keys[max(1, len(picked_keys) // 4):]
+        elif picked_tail:
+            picked_tail = []
+        else:
+            picked_keys = []
+        result = assemble(picked_keys, picked_tail)
+
+    if len(_json_payload_bytes(filename, caption, result)) > max_json_bytes:
+        # Крайний случай: огромный заголовок/комментарий пользователя
+        overhead = len(_json_payload_bytes(filename, caption, ""))
+        keep_chars = max(256, (max_json_bytes - overhead) // 3)
+        result = result[:keep_chars]
+        while result and len(_json_payload_bytes(filename, caption, result)) > max_json_bytes:
+            result = result[: max(0, len(result) - 128)]
+    return result
 
 
 # Регулярные выражения для санитайзинга конфиденциальных данных
@@ -268,6 +375,7 @@ class LogSender:
     ) -> Tuple[bool, str]:
         """Отправляет отчёт через защищённый сервер-шлюз (Cloudflare Worker).
         Токен бота хранится на стороне сервера, клиенту он не передаётся.
+        При обрыве крупной выгрузки автоматически повторяет отправку в компактном виде.
         """
         if not gateway_url or "YOUR-NAME" in gateway_url:
             return False, (
@@ -276,30 +384,26 @@ class LogSender:
                 "report_gateway_url в секции [support] файла config.ini."
             )
 
-        payload = {
-            "filename": filename,
-            "caption": caption,
-            "content": file_bytes.decode("utf-8", errors="replace"),
+        full_text = file_bytes.decode("utf-8", errors="replace")
+        body_bytes = _json_payload_bytes(filename, caption, full_text)
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"Flowery/{_get_app_version()}",
         }
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        is_large = len(body_bytes) > COMPACT_GATEWAY_JSON_BYTES
+        first_timeout = 8.0 if is_large else 15.0
 
-        req = urllib.request.Request(
-            gateway_url,
-            data=body_bytes,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "User-Agent": f"Flowery/{_get_app_version()}"
-            }
-        )
-
-        try:
-            resp_bytes = self._open_url(req, timeout=15.0)
+        def _post(payload_bytes: bytes, timeout_s: float) -> Tuple[bool, str]:
+            req = urllib.request.Request(gateway_url, data=payload_bytes, headers=headers)
+            resp_bytes = self._open_url(req, timeout=timeout_s)
             res_json = json.loads(resp_bytes.decode("utf-8", errors="replace"))
             if res_json.get("ok"):
                 return True, "Лог успешно передан на сервер-шлюз и доставлен разработчику в Telegram!"
-            else:
-                err_msg = res_json.get("error", "Неизвестный ответ шлюза")
-                return False, f"Сервер-шлюз: {err_msg}"
+            err_msg = res_json.get("error", "Неизвестный ответ шлюза")
+            return False, f"Сервер-шлюз: {err_msg}"
+
+        try:
+            return _post(body_bytes, first_timeout)
         except urllib.error.HTTPError as he:
             err_body = he.read().decode("utf-8", errors="ignore")
             try:
@@ -307,6 +411,39 @@ class LogSender:
                 return False, f"Шлюз HTTP {he.code}: {ej.get('error', err_body)}"
             except Exception:
                 return False, f"Шлюз HTTP {he.code}: {err_body[:200]}"
+        except (http.client.RemoteDisconnected, http.client.IncompleteRead, TimeoutError, ConnectionError, urllib.error.URLError, OSError) as e:
+            if not is_large:
+                return False, f"Ошибка соединения со шлюзом: {e}"
+            logger.warning(
+                "Полная выгрузка отчёта (%d Б) оборвалась (%s) — повтор в компактном виде",
+                len(body_bytes),
+                e,
+            )
+            compact_caption = (caption + "\n[Компактная версия]")[:1024] if caption else "[Компактная версия]"
+            compact_text = build_compact_report_text(
+                full_text,
+                max_json_bytes=COMPACT_GATEWAY_JSON_BYTES,
+                filename=filename,
+                caption=compact_caption,
+            )
+            compact_bytes = _json_payload_bytes(filename, compact_caption, compact_text)
+            try:
+                ok, msg = _post(compact_bytes, 12.0)
+                if ok:
+                    return True, (
+                        "Лог доставлен разработчику в компактном виде "
+                        "(сеть оборвала полную выгрузку; включены ключевые события и конец журнала)."
+                    )
+                return False, msg
+            except urllib.error.HTTPError as he2:
+                err_body = he2.read().decode("utf-8", errors="ignore")
+                try:
+                    ej = json.loads(err_body)
+                    return False, f"Шлюз HTTP {he2.code}: {ej.get('error', err_body)}"
+                except Exception:
+                    return False, f"Шлюз HTTP {he2.code}: {err_body[:200]}"
+            except Exception as e2:
+                return False, f"Ошибка соединения со шлюзом: {e2}"
         except Exception as e:
             return False, f"Ошибка соединения со шлюзом: {e}"
 
