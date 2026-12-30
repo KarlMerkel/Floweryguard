@@ -95,6 +95,7 @@ class NetworkAuditTests(unittest.TestCase):
         manager = object.__new__(ProfileManager)
         manager._lock = threading.Lock()
         manager._monitor_running = False
+        manager._monitor_stop = threading.Event()
         manager._last_fingerprint = 'wifi:old'
         manager.active_profile_id = 'home_wifi'
         manager.network_map = {'wifi:new': 'home_wifi'}
@@ -108,7 +109,7 @@ class NetworkAuditTests(unittest.TestCase):
             result.start.side_effect = kwargs['target']
             return result
         with patch('flowguard.profiles.threading.Thread', side_effect=thread), \
-                patch('flowguard.profiles.time.sleep'), \
+                patch.object(manager._monitor_stop, 'wait', return_value=False), \
                 patch('flowguard.profiles.get_network_fingerprint', side_effect=changed):
             manager.start_network_monitor(Mock(), callback)
         callback.assert_called_once_with('home_wifi', 'Дом', 'wifi:new')

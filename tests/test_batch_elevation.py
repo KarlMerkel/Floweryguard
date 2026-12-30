@@ -140,7 +140,7 @@ class TestBatchElevation(unittest.TestCase):
             self.assertIn("FLOWERY_TEST_ARGS=['--status']", res.stdout)
 
     def test_emergency_stop_filter_excludes_client_connections(self):
-        """Аварийный stop.bat не должен выбирать клиентские соединения браузера."""
+        """Аварийный stop.bat выбирает только LISTENING-сокет порта 8118 и проверяет принадлежность процесса Flowery."""
         check_batches = ["stop.bat"]
         for bat in check_batches:
             for base_dir in [".", "Flowery_Release"]:
@@ -149,19 +149,19 @@ class TestBatchElevation(unittest.TestCase):
                     text = f.read()
 
                 self.assertIn(
-                    'findstr /i "LISTENING"',
+                    "-LocalPort 8118 -State Listen",
                     text,
-                    f"{path} must filter strictly for LISTENING sockets to prevent killing browser connections"
-                )
-                self.assertNotIn(
-                    "'netstat -ano ^| findstr \":8118\"'",
-                    text,
-                    f"{path} has unsafe netstat filter without LISTENING check"
+                    f"{path} must filter strictly for LISTENING sockets on port 8118"
                 )
                 self.assertIn(
-                    'for /f "tokens=5" %%P in (\'netstat -ano 2^>nul ^| findstr /i "LISTENING" ^| findstr ":8118"\') do (',
+                    "Flowery.exe",
                     text,
-                    f"{path} must contain safe LISTENING check pattern for port 8118"
+                    f"{path} must verify owning process belongs to Flowery before stopping"
+                )
+                self.assertNotIn(
+                    "taskkill /f /pid %%P",
+                    text,
+                    f"{path} must not blindly kill arbitrary processes on port 8118"
                 )
 
     def test_netstat_listening_filter_rejects_established_client_sockets(self):

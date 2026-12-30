@@ -32,8 +32,36 @@ except ImportError:
 
 logger = get_logger("PacketEngine")
 
-PID_FILE = os.path.join(tempfile.gettempdir(), "flowery_winws.pid")
-STDERR_LOG_FILE = os.path.join(tempfile.gettempdir(), "flowery_winws_stderr.log")
+_DEFAULT_PID_FILE = os.path.join(tempfile.gettempdir(), "flowery_winws.pid")
+_DEFAULT_STDERR_LOG_FILE = os.path.join(tempfile.gettempdir(), "flowery_winws_stderr.log")
+PID_FILE = _DEFAULT_PID_FILE
+STDERR_LOG_FILE = _DEFAULT_STDERR_LOG_FILE
+
+
+def get_pid_file() -> str:
+    """Возвращает путь к PID-файлу winws/winws2 с учётом изоляции FLOWERY_HOME."""
+    base = os.environ.get("FLOWERY_HOME") or tempfile.gettempdir()
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "flowery_winws.pid")
+
+
+def get_stderr_log_file() -> str:
+    """Возвращает путь к stderr-логу winws/winws2 с учётом изоляции FLOWERY_HOME."""
+    base = os.environ.get("FLOWERY_HOME") or tempfile.gettempdir()
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "flowery_winws_stderr.log")
+
+
+def _resolve_pid_file() -> str:
+    if PID_FILE != _DEFAULT_PID_FILE:
+        return PID_FILE
+    return get_pid_file()
+
+
+def _resolve_stderr_log_file() -> str:
+    if STDERR_LOG_FILE != _DEFAULT_STDERR_LOG_FILE:
+        return STDERR_LOG_FILE
+    return get_stderr_log_file()
 ZERO_UDP_BLOB = "0x00000000000000000000000000000000"
 ZERO_256_BLOB = "0x" + ("00" * 256)
 
@@ -244,9 +272,9 @@ def is_winws_tcp_filtering_active(
         is_flowery_proc = False
         if vh is not None:
             is_flowery_proc = getattr(vh, "managed_by_us", False)
-        elif os.path.exists(PID_FILE):
+        elif os.path.exists(_resolve_pid_file()):
             try:
-                with open(PID_FILE, "r", encoding="utf-8") as f:
+                with open(_resolve_pid_file(), "r", encoding="utf-8") as f:
                     content = f.read().strip()
                 if content.isdigit():
                     saved_pid = int(content)
@@ -295,10 +323,11 @@ def cleanup_orphaned_winws() -> None:
     if sys.platform != "win32":
         return
 
-    if os.path.exists(PID_FILE):
+    pid_path = _resolve_pid_file()
+    if os.path.exists(pid_path):
         pid_handled = False
         try:
-            with open(PID_FILE, "r", encoding="utf-8") as f:
+            with open(pid_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
             if content.isdigit():
                 pid = int(content)
@@ -319,8 +348,8 @@ def cleanup_orphaned_winws() -> None:
             logger.debug("cleanup_orphaned_winws by PID failed: %s", e)
         finally:
             try:
-                if os.path.exists(PID_FILE):
-                    os.remove(PID_FILE)
+                if os.path.exists(pid_path):
+                    os.remove(pid_path)
             except Exception:
                 pass
         if pid_handled:
@@ -935,7 +964,9 @@ class PacketEngine:
         cleanup_orphaned_winws()
 
         if is_system_winws_running():
-            print("\033[92m[+] Обнаружен активный zapret (winws/winws2) — Discord Voice UDP защищён\033[0m")
+            if not getattr(self, "_reloading", False):
+                print("\033[92m[+] Обнаружен активный zapret (winws/winws2) — Discord Voice UDP защищён\033[0m")
+            logger.info("[PacketEngine] Обнаружен активный zapret (winws/winws2) — управление оставлено внешнему процессу")
             self.managed_by_us = False
             invalidate_tcp_status_cache()
             return True
@@ -958,7 +989,7 @@ class PacketEngine:
             # Одна повторная попытка при временном STATUS_DLL_INIT_FAILED (0xC0000142) после быстрого перезапуска.
             for attempt in range(2):
                 try:
-                    stderr_handle = open(STDERR_LOG_FILE, "w+b")
+                    stderr_handle = open(_resolve_stderr_log_file(), "w+b")
                 except OSError:
                     stderr_handle = None
 
@@ -1021,13 +1052,14 @@ class PacketEngine:
             self._last_stderr = ""
             stderr_handle = None
             try:
-                with open(PID_FILE, "w", encoding="utf-8") as f:
+                with open(_resolve_pid_file(), "w", encoding="utf-8") as f:
                     f.write(str(self.process.pid))
             except Exception as pe:
                 logger.debug("Failed to write winws PID_FILE: %s", pe)
 
             invalidate_tcp_status_cache()
-            print(f"\033[92m[+] WinDivert Desync запущен в фоне ({engine_label})\033[0m")
+            if not getattr(self, "_reloading", False):
+                print(f"\033[92m[+] WinDivert Desync запущен в фоне ({engine_label})\033[0m")
             logger.info("WinDivert %s запущен: args=%s", engine_label, " ".join(args))
             return True
         except Exception as e:
@@ -1040,7 +1072,8 @@ class PacketEngine:
             self.managed_by_us = False
             self._last_stderr = str(e)
             invalidate_tcp_status_cache()
-            print(f"\033[91m[!] Ошибка запуска winws UDP voice: {e}\033[0m")
+            if not getattr(self, "_reloading", False):
+                print(f"\033[91m[!] Ошибка запуска winws UDP voice: {e}\033[0m")
             logger.error("Ошибка запуска winws: %s", e)
             return False
 
@@ -1061,7 +1094,7 @@ class PacketEngine:
                 logger.warning("[PacketEngine] Не удалось установить правила nftables/iptables для nfqws2")
                 return False
             args = self.build_args()
-            stderr_handle = open(STDERR_LOG_FILE, "w+b")
+            stderr_handle = open(_resolve_stderr_log_file(), "w+b")
             self.process = subprocess.Popen(
                 args,
                 cwd=self.bin_dir,
@@ -1084,12 +1117,13 @@ class PacketEngine:
             self._stderr_handle = stderr_handle
             self._last_args = list(args)
             try:
-                with open(PID_FILE, "w", encoding="utf-8") as f:
+                with open(_resolve_pid_file(), "w", encoding="utf-8") as f:
                     f.write(str(self.process.pid))
             except OSError:
                 pass
             invalidate_tcp_status_cache()
-            print(f"\033[92m[+] nfqws2 (Zapret 2) запущен в фоне ({fw_tool})\033[0m")
+            if not getattr(self, "_reloading", False):
+                print(f"\033[92m[+] nfqws2 (Zapret 2) запущен в фоне ({fw_tool})\033[0m")
             logger.info("[PacketEngine] nfqws2 запущен (%s): %s", fw_tool, " ".join(args))
             return True
         except Exception as exc:
@@ -1127,7 +1161,9 @@ class PacketEngine:
 
     def _stop_unlocked(self, force: bool = False) -> None:
         if self.process and self.managed_by_us:
-            print("  [*] Остановка фонового процесса Discord Voice (winws)...")
+            if not getattr(self, "_reloading", False):
+                print("  [*] Остановка фонового процесса Discord Voice (winws)...")
+            logger.debug("[PacketEngine] Остановка фонового процесса winws/winws2...")
             try:
                 self.process.terminate()
                 self.process.wait(timeout=3)
@@ -1149,8 +1185,9 @@ class PacketEngine:
                     pass
                 self._stderr_handle = None
             try:
-                if os.path.exists(PID_FILE):
-                    os.remove(PID_FILE)
+                pid_path = _resolve_pid_file()
+                if os.path.exists(pid_path):
+                    os.remove(pid_path)
             except Exception as pe:
                 logger.debug("Failed to remove winws PID_FILE: %s", pe)
         elif force:

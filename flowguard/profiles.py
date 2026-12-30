@@ -265,6 +265,9 @@ class ProfileManager:
         self.network_map: Dict[str, str] = {}
         self.active_profile_id = "home_wifi"
         self._monitor_running = False
+        self._monitor_stop = threading.Event()
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._load_corrupt = False
         self._last_fingerprint = ""
         self._load()
 
@@ -276,16 +279,24 @@ class ProfileManager:
         try:
             with open(self.profiles_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
-                self.custom_profiles = data.get("custom_profiles", {})
-                self.network_map = data.get("network_map", {})
-                self.active_profile_id = data.get("last_active_profile", "home_wifi")
-                logger.info(f"Профили сети загружены из {self.profiles_file}: активный={self.active_profile_id}")
+            if not isinstance(data, dict):
+                self._load_corrupt = True
+                logger.warning(f"Файл профилей {self.profiles_file} повреждён (ожидался JSON-объект) — перезапись заблокирована")
+                return
+            self.custom_profiles = data.get("custom_profiles", {}) if isinstance(data.get("custom_profiles"), dict) else {}
+            self.network_map = data.get("network_map", {}) if isinstance(data.get("network_map"), dict) else {}
+            self.active_profile_id = data.get("last_active_profile", "home_wifi")
+            self._load_corrupt = False
+            logger.info(f"Профили сети загружены из {self.profiles_file}: активный={self.active_profile_id}")
         except Exception as e:
-            logger.warning(f"Ошибка загрузки profiles.json: {e}")
+            self._load_corrupt = True
+            logger.warning(f"Ошибка загрузки profiles.json ({self.profiles_file}): {e} — перезапись заблокирована")
 
-    def save(self) -> bool:
-        """Сохраняет профили и привязки сетей в JSON."""
+    def save(self, force: bool = False) -> bool:
+        """Сохраняет профили и привязки сетей в JSON (не затирает повреждённый файл без force)."""
+        if self._load_corrupt and not force:
+            logger.warning(f"Отказ от перезаписи повреждённого файла профилей {self.profiles_file}")
+            return False
         data = {
             "last_active_profile": self.active_profile_id,
             "network_map": self.network_map,
@@ -294,6 +305,7 @@ class ProfileManager:
         try:
             with open(self.profiles_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            self._load_corrupt = False
             logger.debug(f"Профили сохранены в {self.profiles_file}")
             return True
         except Exception as e:
@@ -357,22 +369,37 @@ class ProfileManager:
 
     def start_network_monitor(self, config: Any, on_switch_callback: Optional[Callable] = None) -> None:
         """Запускает фоновый монитор смены сети (переключение профилей на лету)."""
-        if self._monitor_running:
-            return
-        self._monitor_running = True
+        with self._lock:
+            if self._monitor_running:
+                return
+            self._monitor_running = True
+            stop_ev = getattr(self, "_monitor_stop", None)
+            if stop_ev is None:
+                stop_ev = threading.Event()
+                self._monitor_stop = stop_ev
+            stop_ev.clear()
         logger.info("Запущен фоновый монитор сети (NetworkProfileMonitor)")
 
         def _monitor_loop():
-            while self._monitor_running:
-                time.sleep(5.0)
+            while self._monitor_running and not stop_ev.is_set():
+                if stop_ev.wait(5.0):
+                    break
+                if not self._monitor_running or stop_ev.is_set():
+                    break
                 try:
                     curr_fp = get_network_fingerprint()
+                    if stop_ev.is_set():
+                        break
                     with self._lock:
                         last_fp = self._last_fingerprint
                     if curr_fp != last_fp and curr_fp != "default_network":
                         with self._lock:
+                            if stop_ev.is_set():
+                                break
                             self._last_fingerprint = curr_fp
                         new_prof_id = self.network_map.get(curr_fp) or guess_profile_for_network(curr_fp)
+                        if stop_ev.is_set():
+                            break
                         if new_prof_id != self.active_profile_id:
                             self.apply_profile(new_prof_id, config)
                             prof_obj = self.get_profile(new_prof_id)
@@ -383,7 +410,7 @@ class ProfileManager:
                             prof_obj = self.get_profile(new_prof_id)
                             prof_name = prof_obj.get("name", new_prof_id) if prof_obj else new_prof_id
                             logger.info("Сеть изменилась, профиль сохранён: %s", new_prof_id)
-                        if on_switch_callback:
+                        if on_switch_callback and not stop_ev.is_set():
                             try:
                                 on_switch_callback(new_prof_id, prof_name, curr_fp)
                             except Exception as e:
@@ -392,9 +419,19 @@ class ProfileManager:
                     logger.debug(f"Исключение в цикле NetworkProfileMonitor: {e}")
 
         t = threading.Thread(target=_monitor_loop, daemon=True, name="NetworkProfileMonitor")
+        with self._lock:
+            self._monitor_thread = t
         t.start()
 
     def stop_network_monitor(self) -> None:
-        """Останавливает фоновый монитор сети."""
-        self._monitor_running = False
+        """Останавливает фоновый монитор сети и дожидается завершения потока."""
+        with self._lock:
+            self._monitor_running = False
+            stop_ev = getattr(self, "_monitor_stop", None)
+            if stop_ev is not None:
+                stop_ev.set()
+            t = getattr(self, "_monitor_thread", None)
+            self._monitor_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
         logger.debug("Фоновый монитор сети остановлен")

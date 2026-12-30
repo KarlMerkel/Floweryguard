@@ -54,6 +54,23 @@ def _decode_netsh(raw_bytes: bytes) -> str:
     return raw_bytes.decode("latin1", errors="replace")
 
 
+def _netsh_error_detail(res) -> str:
+    """Извлекает диагностический текст ошибки из результата subprocess/Mock."""
+    if res is None:
+        return "timeout"
+    parts = []
+    for raw in (getattr(res, "stdout", None), getattr(res, "stderr", None)):
+        if isinstance(raw, (bytes, bytearray)):
+            text = _decode_netsh(bytes(raw)).strip()
+        elif isinstance(raw, str):
+            text = raw.strip()
+        else:
+            text = ""
+        if text:
+            parts.append(" ".join(text.split()))
+    return " | ".join(parts)
+
+
 def _flush_dns_cache() -> None:
     run_command(["ipconfig", "/flushdns"], timeout=NETSH_TIMEOUT)
 
@@ -343,35 +360,87 @@ class DNSManager:
 
             return success
 
+    def _get_existing_adapters(self) -> Optional[set]:
+        """Возвращает имена всех текущих IPv4-интерфейсов в нижнем регистре.
+
+        Не зависит от языка Windows (разбирает числовые столбцы Idx/Met/MTU).
+        Возвращает None, если список интерфейсов получить не удалось.
+        """
+        res = run_command(
+            ["netsh", "interface", "ipv4", "show", "interfaces"],
+            timeout=NETSH_TIMEOUT,
+            capture=True,
+        )
+        if not succeeded(res):
+            return None
+        raw = getattr(res, "stdout", None)
+        if isinstance(raw, (bytes, bytearray)):
+            out_str = _decode_netsh(bytes(raw))
+        elif isinstance(raw, str):
+            out_str = raw
+        else:
+            return None
+        names = set()
+        for line in out_str.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                iface_name = " ".join(parts[4:]).strip().lower()
+                if iface_name:
+                    names.add(iface_name)
+        return names if names else None
+
     def _restore_adapter(self, iface: str, orig) -> bool:
         if orig == "dhcp" or not isinstance(orig, list) or not orig:
-            res = run_command(["netsh", "interface", "ipv4", "set", "dns", f"name={iface}", "dhcp"],
-                              timeout=NETSH_TIMEOUT)
-            logger.info(f"Восстановлен DNS (DHCP) для '{iface}': "
-                        f"exit_code={res.returncode if res is not None else 'timeout'}")
-            return succeeded(res)
+            res = run_command(
+                ["netsh", "interface", "ipv4", "set", "dns", f"name={iface}", "dhcp"],
+                timeout=NETSH_TIMEOUT,
+                capture=True,
+            )
+            ok = succeeded(res)
+            detail = _netsh_error_detail(res) if not ok else ""
+            logger.info(
+                f"Восстановлен DNS (DHCP) для '{iface}': "
+                f"exit_code={res.returncode if res is not None else 'timeout'}"
+                + (f" ({detail})" if detail else "")
+            )
+            return ok
 
         # Восстанавливаем сохранённые статические адреса пользователя
-        res = run_command(["netsh", "interface", "ipv4", "set", "dns", f"name={iface}", "static",
-                           orig[0], "validate=no"], timeout=NETSH_TIMEOUT)
-        logger.info(f"Восстановлен статический DNS {orig[0]} для '{iface}': "
-                    f"exit_code={res.returncode if res is not None else 'timeout'}")
-        if not succeeded(res):
+        res = run_command(
+            ["netsh", "interface", "ipv4", "set", "dns", f"name={iface}", "static", orig[0], "validate=no"],
+            timeout=NETSH_TIMEOUT,
+            capture=True,
+        )
+        ok = succeeded(res)
+        detail = _netsh_error_detail(res) if not ok else ""
+        logger.info(
+            f"Восстановлен статический DNS {orig[0]} для '{iface}': "
+            f"exit_code={res.returncode if res is not None else 'timeout'}"
+            + (f" ({detail})" if detail else "")
+        )
+        if not ok:
             return False
         for i, extra_ip in enumerate(orig[1:]):
-            extra = run_command(["netsh", "interface", "ipv4", "add", "dns", f"name={iface}", extra_ip,
-                                 f"index={i+2}", "validate=no"], timeout=NETSH_TIMEOUT)
+            extra = run_command(
+                ["netsh", "interface", "ipv4", "add", "dns", f"name={iface}", extra_ip, f"index={i+2}", "validate=no"],
+                timeout=NETSH_TIMEOUT,
+                capture=True,
+            )
             if not succeeded(extra):
-                logger.warning(f"Не удалось вернуть дополнительный DNS {extra_ip} для '{iface}'")
+                extra_detail = _netsh_error_detail(extra)
+                logger.warning(
+                    f"Не удалось вернуть дополнительный DNS {extra_ip} для '{iface}'"
+                    + (f" ({extra_detail})" if extra_detail else "")
+                )
                 return False
         return True
 
     def restore_dns(self, force_all: bool = False) -> bool:
         """Восстанавливает исходные настройки DNS (DHCP или статические IP пользователя).
 
-        Снимок адаптера удаляется только после подтверждённого отката, поэтому
-        неудачное восстановление можно повторить. Возвращает True, если все
-        адаптеры восстановлены.
+        Снимок адаптера удаляется только после подтверждённого отката либо если
+        адаптер больше не существует в системе. Возвращает True, если все
+        актуальные адаптеры восстановлены.
         """
         if not is_admin():
             logger.debug("restore_dns: пропуск (нет прав администратора)")
@@ -384,27 +453,47 @@ class DNSManager:
             if not adapters_to_restore and not force_all:
                 return True
 
-            # Принудительный сброс (явная команда --clean / stop.bat): остальные адаптеры — в DHCP
+            # Даже при force_all восстанавливаем только адаптеры из снимка:
+            # неотслеживаемый статический DNS пользователя не сбрасываем в DHCP.
             if force_all:
-                for iface in self.get_active_interfaces():
+                for iface in self._changed_adapters:
                     if iface not in adapters_to_restore:
                         adapters_to_restore.append(iface)
 
+            if not adapters_to_restore:
+                logger.info("restore_dns: нет сохранённых снимков DNS — настройки адаптеров оставлены без изменений")
+                return True
+
             logger.info(f"Восстановление DNS для адаптеров: {adapters_to_restore}")
+            existing_adapters = self._get_existing_adapters()
 
             all_ok = True
             for iface in adapters_to_restore:
                 tracked = iface in self._changed_adapters
-                orig = self._original_dns.get(iface, "dhcp")
+                if not tracked:
+                    continue
+                orig = self._original_dns.get(iface)
+                if orig is None:
+                    logger.warning(f"Для адаптера '{iface}' отсутствует снимок исходного DNS — пропуск")
+                    all_ok = False
+                    continue
+                if existing_adapters is not None and iface.strip().lower() not in existing_adapters:
+                    logger.warning(
+                        f"Адаптер '{iface}' из снимка DNS отсутствует в системе — "
+                        f"устаревшая запись удалена (исходный DNS: {orig})"
+                    )
+                    self._changed_adapters.remove(iface)
+                    self._original_dns.pop(iface, None)
+                    continue
                 try:
                     ok = self._restore_adapter(iface, orig)
                 except Exception as e:
                     logger.error(f"Ошибка восстановления DNS для '{iface}': {e}")
                     ok = False
-                if ok and tracked:
+                if ok:
                     self._changed_adapters.remove(iface)
                     self._original_dns.pop(iface, None)
-                elif not ok:
+                else:
                     all_ok = False
                     logger.warning(f"DNS адаптера '{iface}' не восстановлен; снимок сохранён для повторной попытки")
 

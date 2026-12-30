@@ -309,29 +309,33 @@ class TestPhase0TlsScoresVoiceCleanDoh(unittest.TestCase):
         self.assertLess(args.index("--wf-tcp=80,443"), args.index("--new"))
 
     def test_voice_helper_crash_on_start_does_not_write_pid_file(self):
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
-        vh = VoiceHelper(mode="proxy")
-        crashed = MagicMock()
-        crashed.pid = 54321
-        crashed.poll.return_value = 1275
-        with patch("flowguard.voice_helper.is_system_winws_running", return_value=False), \
-             patch("flowguard.voice_helper.is_admin", return_value=True), \
-             patch.object(vh, "is_available", return_value=True), \
-             patch("subprocess.Popen", return_value=crashed):
-            self.assertFalse(vh.start())
-        self.assertFalse(os.path.exists(PID_FILE))
-        self.assertFalse(vh.managed_by_us)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            vh = VoiceHelper(mode="proxy")
+            crashed = MagicMock()
+            crashed.pid = 54321
+            crashed.poll.return_value = 1275
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("flowguard.voice_helper.is_system_winws_running", return_value=False), \
+                 patch("flowguard.voice_helper.is_admin", return_value=True), \
+                 patch.object(vh, "is_available", return_value=True), \
+                 patch("subprocess.Popen", return_value=crashed):
+                self.assertFalse(vh.start())
+            self.assertFalse(os.path.exists(pid_file))
+            self.assertFalse(vh.managed_by_us)
 
     def test_cleanup_orphaned_winws_fallback_omits_generic_discord_bin(self):
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
-        with patch("subprocess.run") as mock_run:
-            cleanup_orphaned_winws()
-            ps_script = mock_run.call_args[0][0][-1]
-            self.assertNotIn("discord-ip-discovery.bin", ps_script)
-            self.assertIn("ACTIVE_DISCORD_UDP.bin", ps_script)
-            self.assertIn("winws2.exe", ps_script)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("subprocess.run") as mock_run:
+                cleanup_orphaned_winws()
+                ps_script = mock_run.call_args[0][0][-1]
+                self.assertNotIn("discord-ip-discovery.bin", ps_script)
+                self.assertIn("ACTIVE_DISCORD_UDP.bin", ps_script)
+                self.assertIn("winws2.exe", ps_script)
 
     def test_system_proxy_exact_match_and_force_cleanup_access(self):
         mgr = SystemProxyManager(proxy_address="127.0.0.1:8118")

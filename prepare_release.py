@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import zipfile
 
-VERSION = '1.4.2'
+from flowguard import __version__ as VERSION
 USER_FILES = {'strategy_scores.json', 'strategy_overrides.json', 'dns_snapshot.json',
               'mtu_snapshot.json', '.env'}
 
@@ -154,6 +154,7 @@ def run_release_contract_tests(root):
         'tests.test_firefox_helper',
         'tests.test_quic_windivert_fallback',
         'tests.test_log_window',
+        'tests.test_v143_reliability',
     ]
     import sys
     result = subprocess.run([sys.executable, '-m', 'unittest'] + modules, cwd=root)

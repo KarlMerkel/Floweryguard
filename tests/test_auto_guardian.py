@@ -288,7 +288,12 @@ class TestAutoGuardian(unittest.TestCase):
             "--lua-desync=multidisorder:pos=1,midsld:strategy=2",
             "--dry-run",
         ]
-        res = subprocess.run(args, cwd=pe.bin_dir, capture_output=True, text=True)
+        try:
+            res = subprocess.run(args, cwd=pe.bin_dir, capture_output=True, text=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 740:
+                self.skipTest("winws2.exe требует повышения прав (WinError 740)")
+            raise
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("command line parameters verified", res.stdout)
 

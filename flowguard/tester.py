@@ -67,9 +67,14 @@ def test_proxy_connection(proxy_host: str = "127.0.0.1", proxy_port: int = 8118)
                 size_str = f"{bytes_received // 1024} КБ" if bytes_received >= 1024 else f"{bytes_received} Б"
                 elapsed = int((time.time() - start_time) * 1000)
                 code = resp.getcode()
-                print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92mHTTP {code}\033[0m ({size_str}, {elapsed} мс)")
-                logger.info(f"Тест {name} ({host}): HTTP {code} ({size_str}, {elapsed}мс)")
-                results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code, "bytes_received": bytes_received})
+                if code == 200 and bytes_received == 0:
+                    print(f"  [\033[91m-\033[0m] {name:<20} ({host:<22}) -> \033[91mHTTP 200 (пустой ответ)\033[0m ({elapsed} мс)")
+                    logger.warning(f"Тест {name} ({host}): HTTP 200 с пустым телом ({elapsed}мс)")
+                    results.append({"name": name, "host": host, "status": False, "latency": elapsed, "code": code, "bytes_received": 0, "error": "empty_body"})
+                else:
+                    print(f"  [\033[92m+\033[0m] {name:<20} ({host:<22}) -> \033[92mHTTP {code}\033[0m ({size_str}, {elapsed} мс)")
+                    logger.info(f"Тест {name} ({host}): HTTP {code} ({size_str}, {elapsed}мс)")
+                    results.append({"name": name, "host": host, "status": True, "latency": elapsed, "code": code, "bytes_received": bytes_received})
         except urllib.error.HTTPError as he:
             bytes_received = 0
             try:
@@ -111,27 +116,75 @@ def test_proxy_connection(proxy_host: str = "127.0.0.1", proxy_port: int = 8118)
                 print(f"      \033[93m-> Для YouTube убедитесь, что proxy_youtube = true в config.ini\033[0m")
             results.append({"name": name, "host": host, "status": False, "latency": elapsed, "error": err_msg})
 
-    # Проверка Discord Voice UDP WebRTC (IP Discovery / STUN)
+    # Проверка Discord Voice UDP WebRTC (IP Discovery)
     print("\033[96m[*] Проверка голосового транспорта Discord (UDP WebRTC)...\033[0m")
     import struct
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_sock.settimeout(2.0)
-    packet = struct.pack('>HHI64sH', 1, 70, 181451, b'', 0)
+    expected_ssrc = 181451
+    packet = struct.pack('>HHI64sH', 1, 70, expected_ssrc, b'', 0)
     test_rtc_ip = "35.217.11.71"
     test_rtc_port = 50007
     udp_ok = False
+    udp_error_code = ""
+    udp_error_label = ""
+    udp_error_detail = ""
     try:
         udp_start = time.time()
         udp_sock.sendto(packet, (test_rtc_ip, test_rtc_port))
         resp, _ = udp_sock.recvfrom(1024)
         udp_elapsed = int((time.time() - udp_start) * 1000)
-        if len(resp) >= 70:
+        valid_discovery = False
+        if len(resp) >= 74:
+            msg_type, msg_len, resp_ssrc, raw_ip, resp_port = struct.unpack('>HHI64sH', resp[:74])
+            ip_text = raw_ip.split(b'\x00', 1)[0].decode('ascii', errors='ignore')
+            try:
+                socket.inet_aton(ip_text)
+                ip_ok = bool(ip_text)
+            except OSError:
+                ip_ok = False
+            valid_discovery = (
+                msg_type == 2
+                and msg_len == 70
+                and resp_ssrc == expected_ssrc
+                and ip_ok
+                and 1 <= resp_port <= 65535
+            )
+        if valid_discovery:
             udp_ok = True
             print(f"  [\033[92m+\033[0m] {'Discord Voice UDP':<20} ({test_rtc_ip}:{test_rtc_port:<17}) -> \033[92mOK (WebRTC активен)\033[0m ({udp_elapsed} мс)")
             logger.info(f"Тест Discord Voice UDP ({test_rtc_ip}:{test_rtc_port}): OK ({udp_elapsed}мс)")
             results.append({"name": "Discord Voice UDP", "host": test_rtc_ip, "status": True, "latency": udp_elapsed})
+        else:
+            udp_error_code = "invalid_response"
+            udp_error_label = "Некорректный ответ UDP"
+            udp_error_detail = f"Получено {len(resp)} Б, не является валидным ответом IP Discovery"
+    except (socket.timeout, TimeoutError) as e:
+        logger.debug(f"Discord Voice UDP test timeout: {e}")
+        udp_error_code = "timeout"
+        udp_error_label = "Таймаут UDP (нет ответа)"
+        udp_error_detail = str(e) or "timeout"
+    except OSError as e:
+        logger.debug(f"Discord Voice UDP test OSError: {e}")
+        winerr = getattr(e, "winerror", None)
+        if winerr in (10051, 10065) or "unreachable" in str(e).lower():
+            udp_error_code = "network_unreachable"
+            udp_error_label = "Сеть/маршрут UDP недоступны"
+        elif winerr == 10013 or isinstance(e, PermissionError):
+            udp_error_code = "permission_denied"
+            udp_error_label = "Отправка UDP запрещена системой/брандмауэром"
+        elif winerr == 10054 or isinstance(e, ConnectionResetError):
+            udp_error_code = "connection_reset"
+            udp_error_label = "Сброс UDP (ICMP Port Unreachable / RST)"
+        else:
+            udp_error_code = "os_error"
+            udp_error_label = f"Ошибка сокета UDP ({type(e).__name__})"
+        udp_error_detail = str(e)
     except Exception as e:
         logger.debug(f"Discord Voice UDP test exception: {e}")
+        udp_error_code = "error"
+        udp_error_label = f"Ошибка UDP ({type(e).__name__})"
+        udp_error_detail = str(e)
     finally:
         try:
             udp_sock.close()
@@ -139,10 +192,11 @@ def test_proxy_connection(proxy_host: str = "127.0.0.1", proxy_port: int = 8118)
             logger.debug(f"udp_sock.close exception: {e}")
 
     if not udp_ok:
-        print(f"  [\033[93m!\033[0m] {'Discord Voice UDP':<20} ({test_rtc_ip}:{test_rtc_port:<17}) -> \033[93mUDP блокируется провайдером\033[0m")
-        print("      \033[90m-> Для войсов убедитесь, что start.bat запущен от имени Администратора\033[0m")
-        logger.warning(f"Тест Discord Voice UDP ({test_rtc_ip}:{test_rtc_port}): заблокирован оператором")
-        results.append({"name": "Discord Voice UDP", "host": test_rtc_ip, "status": False, "error": "UDP blocked"})
+        print(f"  [\033[93m!\033[0m] {'Discord Voice UDP':<20} ({test_rtc_ip}:{test_rtc_port:<17}) -> \033[93m{udp_error_label}\033[0m")
+        if udp_error_code == "timeout":
+            print("      \033[90m-> Нет ответа (возможна блокировка UDP или недоступность узла); проверьте запуск от имени Администратора\033[0m")
+        logger.warning(f"Тест Discord Voice UDP ({test_rtc_ip}:{test_rtc_port}): {udp_error_label} ({udp_error_detail})")
+        results.append({"name": "Discord Voice UDP", "host": test_rtc_ip, "status": False, "error": udp_error_code or "udp_error", "detail": udp_error_detail})
 
     print()
     return results

@@ -84,20 +84,20 @@ class TestTelegramMeduzaFixes(unittest.TestCase):
 
     def test_winws_pid_file_avoids_powershell(self):
         """При наличии валидного PID_FILE Flowery winws не вызывает PowerShell."""
+        import tempfile
         current_pid = os.getpid()
-        with open(PID_FILE, "w", encoding="utf-8") as f:
-            f.write(str(current_pid))
         vh = MagicMock(managed_by_us=True, mode="proxy", tcp_desync=False)
-        try:
-            with patch("subprocess.check_output") as mock_check, \
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            with open(pid_file, "w", encoding="utf-8") as f:
+                f.write(str(current_pid))
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("subprocess.check_output") as mock_check, \
                  patch("flowguard.voice_helper.is_system_winws_running", return_value=True), \
                  patch("flowguard.voice_helper.get_active_voice_helper", return_value=vh):
                 mock_check.side_effect = AssertionError("PowerShell should NOT be called!")
                 active = is_winws_tcp_filtering_active(voice_helper=vh, force_refresh=True)
                 self.assertFalse(active)
-        finally:
-            if os.path.exists(PID_FILE):
-                os.remove(PID_FILE)
 
     def test_power_watchdog_startup_grace_period(self):
         """PowerWatchdog в первые 15 секунд холодного запуска не считает сокет мертвым."""

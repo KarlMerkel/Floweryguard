@@ -189,14 +189,16 @@ class TestDiscordWinwsCoexistence(unittest.TestCase):
     def test_cleanup_orphaned_winws_with_pid_file(self):
         """Если существует PID_FILE, cleanup_orphaned_winws() убивает только указанный PID."""
         import os
-        from flowguard.voice_helper import PID_FILE, cleanup_orphaned_winws
+        import tempfile
+        from flowguard.voice_helper import cleanup_orphaned_winws
 
         test_pid = 76543
-        with open(PID_FILE, "w", encoding="utf-8") as f:
-            f.write(str(test_pid))
-
-        try:
-            with patch("subprocess.run") as mock_run:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            with open(pid_file, "w", encoding="utf-8") as f:
+                f.write(str(test_pid))
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("subprocess.run") as mock_run:
                 cleanup_orphaned_winws()
 
                 self.assertTrue(mock_run.called)
@@ -212,72 +214,71 @@ class TestDiscordWinwsCoexistence(unittest.TestCase):
                 self.assertNotIn("ACTIVE_DISCORD_UDP.bin", ps_script)
 
                 # PID_FILE должен быть удален
-                self.assertFalse(os.path.exists(PID_FILE))
-        finally:
-            if os.path.exists(PID_FILE):
-                os.remove(PID_FILE)
+                self.assertFalse(os.path.exists(pid_file))
 
     def test_cleanup_orphaned_winws_fallback_no_generic_filters(self):
         """Без PID_FILE fallback в cleanup_orphaned_winws() использует только
         Flowery-специфичные маркеры и не трогает чужие zapret (bol-van, Flowseal)."""
         import os
-        from flowguard.voice_helper import PID_FILE, cleanup_orphaned_winws
+        import tempfile
+        from flowguard.voice_helper import cleanup_orphaned_winws
 
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("subprocess.run") as mock_run:
+                cleanup_orphaned_winws()
 
-        with patch("subprocess.run") as mock_run:
-            cleanup_orphaned_winws()
+                self.assertTrue(mock_run.called)
+                args = mock_run.call_args[0][0]
+                ps_script = args[args.index("-Command") + 1]
 
-            self.assertTrue(mock_run.called)
-            args = mock_run.call_args[0][0]
-            ps_script = args[args.index("-Command") + 1]
+                # Должен содержать только маркеры Flowery
+                self.assertIn("ACTIVE_DISCORD_UDP.bin", ps_script)
+                self.assertIn("_MEI", ps_script)
 
-            # Должен содержать только маркеры Flowery
-            self.assertIn("ACTIVE_DISCORD_UDP.bin", ps_script)
-            self.assertIn("_MEI", ps_script)
-
-            # Никаких общих портов или generic флагов
-            forbidden = [
-                "50000-65535",
-                "50000-50100",
-                "19294-19344",
-                "52811",
-                "fake-discord",
-                "fake-stun",
-                "*zapret_bin*",
-            ]
-            for f_pattern in forbidden:
-                self.assertNotIn(f_pattern, ps_script, f"Forbidden generic pattern found: {f_pattern}")
+                # Никаких общих портов или generic флагов
+                forbidden = [
+                    "50000-65535",
+                    "50000-50100",
+                    "19294-19344",
+                    "52811",
+                    "fake-discord",
+                    "fake-stun",
+                    "*zapret_bin*",
+                ]
+                for f_pattern in forbidden:
+                    self.assertNotIn(f_pattern, ps_script, f"Forbidden generic pattern found: {f_pattern}")
 
     def test_voice_helper_start_stop_pid_file_lifecycle(self):
         """VoiceHelper при запуске сохраняет PID в PID_FILE, а при stop() удаляет его."""
         import os
-        from flowguard.voice_helper import PID_FILE, VoiceHelper
+        import tempfile
+        from flowguard.voice_helper import VoiceHelper
 
-        if os.path.exists(PID_FILE):
-            os.remove(PID_FILE)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            vh = VoiceHelper(mode="proxy")
+            mock_proc = MagicMock()
+            mock_proc.pid = 98765
+            mock_proc.poll.return_value = None
 
-        vh = VoiceHelper(mode="proxy")
-        mock_proc = MagicMock()
-        mock_proc.pid = 98765
-        mock_proc.poll.return_value = None
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("flowguard.voice_helper.is_system_winws_running", side_effect=[False, True, True]), \
+                 patch("flowguard.voice_helper.is_admin", return_value=True), \
+                 patch.object(vh, "is_available", return_value=True), \
+                 patch("subprocess.Popen", return_value=mock_proc):
 
-        with patch("flowguard.voice_helper.is_system_winws_running", side_effect=[False, True, True]), \
-             patch("flowguard.voice_helper.is_admin", return_value=True), \
-             patch.object(vh, "is_available", return_value=True), \
-             patch("subprocess.Popen", return_value=mock_proc):
+                started = vh.start()
+                self.assertTrue(started)
+                self.assertTrue(os.path.exists(pid_file))
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read().strip(), "98765")
 
-            started = vh.start()
-            self.assertTrue(started)
-            self.assertTrue(os.path.exists(PID_FILE))
-            with open(PID_FILE, "r", encoding="utf-8") as f:
-                self.assertEqual(f.read().strip(), "98765")
-
-            # Остановка
-            vh.stop()
-            mock_proc.terminate.assert_called_once()
-            self.assertFalse(os.path.exists(PID_FILE))
+                # Остановка
+                vh.stop()
+                mock_proc.terminate.assert_called_once()
+                self.assertFalse(os.path.exists(pid_file))
 
     def test_external_winws_not_terminated_by_cleanup_orphaned_winws(self):
         """Проверяет на уровне выполнения PowerShell-фильтра, что сторонние winws.exe
@@ -320,26 +321,25 @@ class TestDiscordWinwsCoexistence(unittest.TestCase):
         """Если PID_FILE повреждён (пустой или не число), cleanup_orphaned_winws()
         удаляет повреждённый файл и переходит к безопасному fallback."""
         import os
-        from flowguard.voice_helper import PID_FILE, cleanup_orphaned_winws
+        import tempfile
+        from flowguard.voice_helper import cleanup_orphaned_winws
 
-        with open(PID_FILE, "w", encoding="utf-8") as f:
-            f.write("corrupted_pid_text")
-
-        try:
-            with patch("subprocess.run") as mock_run:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "flowery_winws.pid")
+            with open(pid_file, "w", encoding="utf-8") as f:
+                f.write("corrupted_pid_text")
+            with patch("flowguard.packet_engine.PID_FILE", pid_file), \
+                 patch("subprocess.run") as mock_run:
                 cleanup_orphaned_winws()
 
                 # Должен удалиться повреждённый PID_FILE
-                self.assertFalse(os.path.exists(PID_FILE))
+                self.assertFalse(os.path.exists(pid_file))
                 # Должен вызваться fallback с Flowery маркерами
                 self.assertTrue(mock_run.called)
                 args = mock_run.call_args[0][0]
                 ps_script = args[args.index("-Command") + 1]
                 self.assertIn("ACTIVE_DISCORD_UDP.bin", ps_script)
                 self.assertNotIn("ProcessId = corrupted_pid_text", ps_script)
-        finally:
-            if os.path.exists(PID_FILE):
-                os.remove(PID_FILE)
 
 
 if __name__ == "__main__":

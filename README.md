@@ -1,10 +1,18 @@
-# Flowery (Glue) 1.4.2
+# Flowery (Glue) 1.4.3
 
 Flowery — инструмент для **Windows x64 и Linux x64**, который помогает открывать сайты и сервисы при ограничениях DPI или мобильного тетеринга. Объединяет пакетный движок **Zapret 2** (`winws2.exe` / `nfqws2` + Lua), автономный **`AutoGuardian` (`/24`)**, локальный HTTP/HTTPS-прокси с DoH и встроенный **Telegram WebSocket-прокси**.
 
-**Последний выпуск: [Flowery 1.4.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.2)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
+**Текущая версия в разработке: `1.4.3`** · **Последний опубликованный выпуск: [Flowery 1.4.2](https://github.com/KarlMerkel/Floweryguard/releases/tag/v1.4.2)** · [Все выпуски](https://github.com/KarlMerkel/Floweryguard/releases)
 
-## Что нового в 1.4.2 (багфикс)
+## Что нового в 1.4.3 (надёжность и безопасность системы)
+
+- **Безопасный откат Windows/Linux/Firefox:** атомарный откат при ошибке `system_proxy.enable()`, защита сторонних прокси в `force_cleanup()` и `stop.bat`, сохранение `firefox_policies_backup.json` до записи `policies.json`, откат DNS строго по снимку, честный статус Linux `disable()`.
+- **Надёжный запуск и коды выхода:** `start_services()` откатывает состояние и не включает системный прокси при занятом порту или провале самопроверки; `reset_system()` и `start.bat` / `stop.bat` возвращают реальный код ошибки.
+- **Изоляция тестов:** `PID_FILE` / `STDERR_LOG_FILE` учитывают `FLOWERY_HOME`; тесты не трогают общий `%TEMP%\flowery_winws.pid`.
+- **Честная диагностика и конфиг:** HTTP `200` с пустым телом — ошибка; проверка формата UDP IP Discovery и различение ошибок сокета; защита повреждённого `network_profiles.json` и безопасная остановка монитора сети; секционные переопределения `(section, key)` в `config.py`.
+- **Улучшенный `winws2`/`AutoGuardian`:** слот `8` (`fakedsplit`), приоритет слота `3`, передача `silent_drop` при ротации IP, до 3 попыток `direct` на `silent_drop`, быстрый выход из неподтверждённого слота (`unproven_retry_sec = 25 с`).
+
+## Что было в 1.4.2 (багфикс)
 
 - **Точный `AutoGuardian` по `winws2` hostlist:** наблюдение ограничено `winws2_hostlist.txt` + `winws2_auto_hostlist.txt` (с учётом `exclude.txt`) по границам имени домена; `winws2_hostlist.txt` создаётся лениво при реальном запуске движка.
 - **Надёжный `reload_seeds()` и `PowerWatchdog`:** общий `RLock`, ожидание завершения `winws2.exe` перед перезапуском, `try/except` в цикле мониторинга, защита от ложного срабатывания во время `_reloading`, сброс счётчика перезапусков после `600 с` стабильной работы.

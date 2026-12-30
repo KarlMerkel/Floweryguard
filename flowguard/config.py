@@ -145,17 +145,42 @@ class Config:
         else:
             logger.info("Файл config.ini не найден, используются параметры по умолчанию.")
 
+    def set_section_override(self, section: str, key: str, value: Any) -> None:
+        """Устанавливает динамическое переопределение параметра с явным указанием секции."""
+        self._overrides[(section, key)] = value
+
+    def _find_unique_section_for_key(self, key: str) -> str:
+        sections = [sec for sec, items in DEFAULT_CONFIG.items() if key in items]
+        if len(sections) == 1:
+            return sections[0]
+        if not sections:
+            raise KeyError(f"Неизвестный ключ конфигурации: '{key}' (используйте set_section_override)")
+        raise ValueError(
+            f"Неоднозначный ключ конфигурации '{key}' (секции: {', '.join(sections)}); "
+            f"используйте set_section_override(section, key, value)"
+        )
+
     def set_override(self, key: str, value: Any) -> None:
-        """Устанавливает динамическое переопределение параметра во время работы."""
-        self._overrides[key] = value
+        """Устанавливает динамическое переопределение параметра (с проверкой однозначности секции)."""
+        sections = [sec for sec, items in DEFAULT_CONFIG.items() if key in items]
+        if len(sections) == 1:
+            self._overrides[(sections[0], key)] = value
+        elif not sections:
+            # Динамические/тестовые ключи вне DEFAULT_CONFIG не могут конфликтовать между секциями.
+            self._overrides[key] = value
+        else:
+            raise ValueError(
+                f"Неоднозначный ключ конфигурации '{key}' (секции: {', '.join(sections)}); "
+                f"используйте set_section_override(section, key, value)"
+            )
 
     def set_value(self, section: str, key: str, value: Any) -> None:
-        """Устанавливает значение параметра в конфиге и обновляет кэш."""
+        """Устанавливает значение параметра в конфиге и обновляет секционный кэш."""
         if not self._parser.has_section(section):
             self._parser.add_section(section)
         str_val = str(value).lower() if isinstance(value, bool) else str(value)
         self._parser.set(section, key, str_val)
-        self._overrides[key] = value
+        self._overrides[(section, key)] = value
 
     def save(self, filepath: Optional[str] = None) -> bool:
         """Сохраняет текущую конфигурацию в файл config.ini."""
@@ -190,9 +215,23 @@ class Config:
     def _fallback(self, section: str, key: str, default: Any) -> Any:
         return self._profile_overrides.get(key, DEFAULT_CONFIG.get(section, {}).get(key, default))
 
-    def get_str(self, section: str, key: str) -> str:
+    def _get_override(self, section: str, key: str):
+        if (section, key) in self._overrides:
+            return True, self._overrides[(section, key)]
         if key in self._overrides:
-            return str(self._overrides[key])
+            # Обратная совместимость со старыми прямыми записями _overrides[key]
+            # только для ключей, однозначно принадлежащих одной секции.
+            sections = [sec for sec, items in DEFAULT_CONFIG.items() if key in items]
+            if len(sections) == 1 and sections[0] == section:
+                return True, self._overrides[key]
+            if not sections:
+                return True, self._overrides[key]
+        return False, None
+
+    def get_str(self, section: str, key: str) -> str:
+        found, val = self._get_override(section, key)
+        if found:
+            return str(val)
         fallback = str(self._fallback(section, key, ""))
         try:
             return self._parser.get(section, key, fallback=fallback)
@@ -201,11 +240,12 @@ class Config:
             return fallback
 
     def get_int(self, section: str, key: str) -> int:
-        if key in self._overrides:
+        found, val = self._get_override(section, key)
+        if found:
             try:
-                return int(self._overrides[key])
+                return int(val)
             except (ValueError, TypeError) as e:
-                logger.debug(f"Ошибка парсинга override get_int({key}): {e}")
+                logger.debug(f"Ошибка парсинга override get_int([{section}] {key}): {e}")
         fallback = int(self._fallback(section, key, 0))
         try:
             return self._parser.getint(section, key, fallback=fallback)
@@ -214,11 +254,12 @@ class Config:
             return fallback
 
     def get_float(self, section: str, key: str) -> float:
-        if key in self._overrides:
+        found, val = self._get_override(section, key)
+        if found:
             try:
-                return float(self._overrides[key])
+                return float(val)
             except (ValueError, TypeError) as e:
-                logger.debug(f"Ошибка парсинга override get_float({key}): {e}")
+                logger.debug(f"Ошибка парсинга override get_float([{section}] {key}): {e}")
         fallback = float(self._fallback(section, key, 0.0))
         try:
             return self._parser.getfloat(section, key, fallback=fallback)
@@ -227,8 +268,9 @@ class Config:
             return fallback
 
     def get_bool(self, section: str, key: str) -> bool:
-        if key in self._overrides:
-            return bool(self._overrides[key])
+        found, val = self._get_override(section, key)
+        if found:
+            return bool(val)
         fallback = bool(self._fallback(section, key, False))
         try:
             return self._parser.getboolean(section, key, fallback=fallback)

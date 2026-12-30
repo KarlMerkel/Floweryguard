@@ -258,15 +258,39 @@ class SystemProxyManager:
 
             proxy_server_value = self.registry_proxy_server()
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_server_value)
+                # Записываем ProxyOverride и ProxyServer ДО включения ProxyEnable=1,
+                # а при любой ошибке сразу откатываем реестр к исходному состоянию.
                 winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, self.proxy_override)
+                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_server_value)
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
 
             refresh_system_proxy_settings()
             self._is_active = True
             logger.info(f"Системный прокси Windows включен: {proxy_server_value}")
             return True
         except Exception as e:
+            self._is_active = False
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                    prev_enable = self.original_enable if self.original_enable is not None else 0
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, prev_enable)
+                    if self.original_server and not self._matches_proxy_address(self.original_server):
+                        winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, self.original_server)
+                    else:
+                        try:
+                            winreg.DeleteValue(key, "ProxyServer")
+                        except FileNotFoundError:
+                            pass
+                    if self.original_override:
+                        winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, self.original_override)
+                    else:
+                        try:
+                            winreg.DeleteValue(key, "ProxyOverride")
+                        except FileNotFoundError:
+                            pass
+                refresh_system_proxy_settings()
+            except Exception as rollback_exc:
+                logger.error(f"Не удалось откатить системный прокси после ошибки включения: {rollback_exc}")
             logger.error(f"Ошибка включения системного прокси: {e}")
             print(f"[!] Ошибка включения системного прокси: {e}")
             return False
@@ -287,11 +311,16 @@ class SystemProxyManager:
         if not self._is_active and not force:
             return False
         if sys.platform != "win32":
+            ok = False
             try:
                 from flowguard.linux_backend import clear_linux_desktop_proxy
-                clear_linux_desktop_proxy()
+                ok = bool(clear_linux_desktop_proxy())
             except Exception as e:
-                logger.debug("Linux desktop proxy disable failed: %s", e)
+                logger.warning("Linux desktop proxy disable failed: %s", e)
+                ok = False
+            if not ok:
+                logger.warning("Не удалось отключить системный прокси Linux")
+                return False
             self._is_active = False
             return True
 
@@ -330,41 +359,65 @@ class SystemProxyManager:
             return False
 
     def force_cleanup(self) -> bool:
-        """Принудительно сбрасывает настройки прокси до состояния по умолчанию."""
+        """Принудительно сбрасывает настройки прокси, только если они принадлежат Flowery."""
         if sys.platform != "win32":
             return self.disable(force=True)
         try:
             access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+            all_ok = True
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, 0, access) as key:
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-                removed_our_server = False
+                cur_enable = 0
                 cur_server = None
+                cur_override = None
+                try:
+                    cur_enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                except (FileNotFoundError, KeyError):
+                    pass
                 try:
                     cur_server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                    if self._matches_proxy_address(cur_server):
-                        winreg.DeleteValue(key, "ProxyServer")
-                        removed_our_server = True
-                except FileNotFoundError:
-                    removed_our_server = True
-                    logger.debug("force_cleanup: ProxyServer уже отсутствует в реестре")
-                except Exception as e:
-                    logger.debug(f"force_cleanup: ошибка удаления ProxyServer: {e}")
-
+                except (FileNotFoundError, KeyError):
+                    pass
                 try:
                     cur_override, _ = winreg.QueryValueEx(key, "ProxyOverride")
-                    override_is_ours = bool(
-                        cur_override and any(m in cur_override.lower() for m in ("<local>", "msftconnecttest.com", "msftncsi.com"))
-                    )
-                    if removed_our_server or (not cur_server and override_is_ours):
+                except (FileNotFoundError, KeyError):
+                    pass
+
+                server_is_ours = self._matches_proxy_address(cur_server)
+                override_is_ours = bool(
+                    cur_override and any(m in str(cur_override).lower() for m in ("<local>", "msftconnecttest.com", "msftncsi.com"))
+                )
+                # Не отключаем сторонний системный прокси пользователя (VPN, корпоративный прокси и др.).
+                if cur_server and not server_is_ours:
+                    logger.warning(f"force_cleanup: обнаружен сторонний прокси '{cur_server}' — оставлен без изменений")
+                    self._is_active = False
+                    return False
+
+                if cur_enable or server_is_ours:
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+
+                if server_is_ours:
+                    try:
+                        winreg.DeleteValue(key, "ProxyServer")
+                    except FileNotFoundError:
+                        logger.debug("force_cleanup: ProxyServer уже отсутствует в реестре")
+                    except Exception as e:
+                        logger.error(f"force_cleanup: ошибка удаления ProxyServer: {e}")
+                        all_ok = False
+
+                if server_is_ours or (not cur_server and override_is_ours):
+                    try:
                         winreg.DeleteValue(key, "ProxyOverride")
-                except FileNotFoundError:
-                    logger.debug("force_cleanup: ProxyOverride уже отсутствует в реестре")
-                except Exception as e:
-                    logger.debug(f"force_cleanup: ошибка удаления ProxyOverride: {e}")
+                    except FileNotFoundError:
+                        logger.debug("force_cleanup: ProxyOverride уже отсутствует в реестре")
+                    except Exception as e:
+                        logger.error(f"force_cleanup: ошибка удаления ProxyOverride: {e}")
+                        all_ok = False
+
             refresh_system_proxy_settings()
-            self._is_active = False
-            logger.info("Принудительный сброс настроек системного прокси выполнен успешно")
-            return True
+            if all_ok:
+                self._is_active = False
+                logger.info("Принудительный сброс настроек системного прокси выполнен успешно")
+            return all_ok
         except Exception as e:
             logger.error(f"Ошибка принудительного сброса прокси: {e}")
             print(f"[!] Ошибка принудительного сброса прокси: {e}")

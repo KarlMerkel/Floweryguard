@@ -12,6 +12,7 @@
   исходное состояние.
 """
 
+import copy
 import json
 import os
 import re
@@ -367,6 +368,8 @@ class FirefoxPolicyManager:
             parent_dir = os.path.dirname(os.path.abspath(path))
             created_dir = bool(prev_entry.get("created_dir")) if prev_entry else (not os.path.isdir(parent_dir))
 
+            prev_backup_entry = copy.deepcopy(prev_entry) if prev_entry is not None else None
+            entry_changed = False
             if prev_entry is None:
                 # Если бэкапа не было, но файл уже целиком создан Flowery ранее,
                 # считаем что исходно файла не существовало.
@@ -379,7 +382,7 @@ class FirefoxPolicyManager:
                     "managed_keys": sorted(desired_keys.keys()),
                     "written_values": desired_keys,
                 }
-                backup_dirty = True
+                entry_changed = True
             else:
                 new_managed = sorted(managed_before | set(desired_keys.keys()))
                 new_written = dict(prev_entry.get("written_values") or {})
@@ -390,7 +393,21 @@ class FirefoxPolicyManager:
                 ):
                     prev_entry["managed_keys"] = new_managed
                     prev_entry["written_values"] = new_written
-                    backup_dirty = True
+                    entry_changed = True
+
+            # Критично: сначала сохраняем бэкап на диск, и ТОЛЬКО после успеха меняем policies.json.
+            if entry_changed:
+                try:
+                    self._save_backup(backup)
+                except OSError as exc:
+                    if prev_backup_entry is None:
+                        backup.pop(norm_path, None)
+                    else:
+                        backup[norm_path] = prev_backup_entry
+                    msg = f"Не удалось сохранить бэкап policies.json (политика не изменена): {exc}"
+                    logger.warning("[Firefox] %s", msg)
+                    result["warnings"].append(msg)
+                    continue
 
             changed = (not existed) or (original_text != rendered)
             if changed:
@@ -399,6 +416,15 @@ class FirefoxPolicyManager:
                     result["changed"] = True
                     logger.info("[Firefox] Применена политика прокси (%s): %s", mode, path)
                 except OSError as exc:
+                    if entry_changed:
+                        if prev_backup_entry is None:
+                            backup.pop(norm_path, None)
+                        else:
+                            backup[norm_path] = prev_backup_entry
+                        try:
+                            self._save_backup(backup)
+                        except OSError as rb_exc:
+                            logger.warning("[Firefox] Не удалось откатить бэкап policies.json: %s", rb_exc)
                     msg = f"Не удалось записать {path}: {exc}"
                     logger.warning("[Firefox] %s", msg)
                     result["warnings"].append(msg)
@@ -408,12 +434,6 @@ class FirefoxPolicyManager:
 
             result["paths"].append(path)
             result["applied"] = True
-
-        if backup_dirty:
-            try:
-                self._save_backup(backup)
-            except OSError as exc:
-                logger.warning("[Firefox] Не удалось сохранить бэкап policies.json: %s", exc)
 
         if result["applied"]:
             self._is_active = True

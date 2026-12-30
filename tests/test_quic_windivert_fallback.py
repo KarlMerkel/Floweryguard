@@ -144,7 +144,12 @@ class QuicWindivertFallbackTests(unittest.TestCase):
         )
         args = pe.build_winws2_args()
         cmd = [args[0], "--dry-run"] + args[1:]
-        res = subprocess.run(cmd, cwd=bin_dir, capture_output=True, text=True, timeout=10)
+        try:
+            res = subprocess.run(cmd, cwd=bin_dir, capture_output=True, text=True, timeout=10)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 740:
+                self.skipTest("winws2.exe требует повышения прав (WinError 740)")
+            raise
         self.assertEqual(res.returncode, 0, f"winws2 --dry-run failed: {res.stdout}\n{res.stderr}")
 
     def test_banner_uses_current_package_version(self):

@@ -203,4 +203,6 @@ if defined EXIT_CODE (
 )
 echo.
 pause
-exit /b 0
+set "FINAL_EXIT=0"
+if defined EXIT_CODE set "FINAL_EXIT=!EXIT_CODE!"
+exit /b !FINAL_EXIT!

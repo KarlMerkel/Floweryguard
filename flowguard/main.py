@@ -687,28 +687,60 @@ class FloweryApp:
                     self.voice_helper.stop()
                     self.voice_helper.start()
 
-    def reset_system(self) -> None:
-        """Полный принудительный сброс всех сетевых параметров Windows в дефолтное состояние."""
+    def reset_system(self) -> bool:
+        """Восстанавливает сетевые параметры Windows, изменённые Flowery (честный отчёт по каждому шагу)."""
         print("\033[96m[*] Запуск сброса параметров Windows (прокси, QUIC, TTL, DNS)...\033[0m")
-        self.proxy_mgr.force_cleanup()
-        print("  \033[92m[+]\033[0m Системный прокси Windows отключен")
+        failures: List[str] = []
+
+        if self.proxy_mgr.force_cleanup():
+            print("  \033[92m[+]\033[0m Системный прокси Windows отключен")
+        else:
+            failures.append("системный прокси")
+            print("  \033[93m[!]\033[0m Системный прокси не сброшен (сторонний прокси или ошибка)")
+
         if is_admin():
             if getattr(self, "firefox_helper", None) is not None:
-                self.firefox_helper.force_cleanup()
-                print("  \033[92m[+]\033[0m Политика прокси Firefox восстановлена")
+                if self.firefox_helper.force_cleanup():
+                    print("  \033[92m[+]\033[0m Политика прокси Firefox восстановлена")
+                else:
+                    failures.append("политика Firefox")
+                    print("  \033[93m[!]\033[0m Не удалось полностью восстановить политику прокси Firefox")
             if self.quic_blocker.is_rule_present():
-                self.quic_blocker.unblock_quic()
-                print("  \033[92m[+]\033[0m Правило блокировки QUIC удалено из Windows Firewall")
+                if self.quic_blocker.unblock_quic():
+                    print("  \033[92m[+]\033[0m Правило блокировки QUIC удалено из Windows Firewall")
+                else:
+                    failures.append("QUIC")
+                    print("  \033[93m[!]\033[0m Не удалось удалить правило блокировки QUIC")
             if self.ttl_mgr.restore_ttl(force=True):
                 print("  \033[92m[+]\033[0m Значение DefaultTTL восстановлено")
+            else:
+                failures.append("TTL")
+                print("  \033[93m[!]\033[0m Не удалось восстановить DefaultTTL")
             if self.mtu_mgr.restore_mtu(force=True):
                 print("  \033[92m[+]\033[0m Значение MTU сетевых адаптеров восстановлено")
-            self.dns_mgr.restore_dns(force_all=True)
-            print("  \033[92m[+]\033[0m Сетевые DNS возвращены к DHCP")
+            else:
+                failures.append("MTU")
+                print("  \033[93m[!]\033[0m Не удалось восстановить MTU сетевых адаптеров")
+            if self.dns_mgr.restore_dns(force_all=False):
+                print("  \033[92m[+]\033[0m DNS восстановлен по сохранённому снимку (или не менялся Flowery)")
+            else:
+                failures.append("DNS")
+                print("  \033[93m[!]\033[0m Не удалось восстановить DNS по снимку")
         else:
-            print("  \033[93m[!]\033[0m Для сброса брандмауэра и TTL требуются права Администратора")
-        self.voice_helper.stop(force=True)
-        print("\033[92m[+] Все параметры успешно возвращены к дефолтным значениям.\033[0m")
+            print("  \033[93m[!]\033[0m Для сброса брандмауэра, TTL, MTU, DNS и Firefox требуются права Администратора")
+            failures.append("права администратора")
+
+        try:
+            self.voice_helper.stop(force=True)
+        except Exception as exc:
+            failures.append("winws2")
+            logger.warning("[Main] Ошибка остановки voice_helper при reset_system: %s", exc)
+
+        if failures:
+            print("\033[93m[!] Сброс выполнен с ошибками/пропусками: " + ", ".join(failures) + "\033[0m")
+            return False
+        print("\033[92m[+] Все отслеживаемые параметры успешно восстановлены.\033[0m")
+        return True
 
     def run_tests_tool(self) -> None:
         """Инструмент экспресс-тестирования доступности сервисов через Flowery."""
@@ -1589,12 +1621,10 @@ class FloweryApp:
 
         # 3. Локальный прокси на временном порту (не трогает рабочий :8118 и реестр Windows)
         probe_cfg = Config(config_path="__self_check_ephemeral__.ini")
-        probe_cfg._overrides.update({
-            "host": "127.0.0.1",
-            "port": 0,
-            "timeout": 2,
-            "auto_strategy": False,
-        })
+        probe_cfg.set_section_override("proxy", "host", "127.0.0.1")
+        probe_cfg.set_section_override("proxy", "port", 0)
+        probe_cfg.set_section_override("proxy", "timeout", 2)
+        probe_cfg.set_section_override("strategy", "auto_strategy", False)
         probe_proxy = DPIBypassProxy(probe_cfg)
         try:
             probe_proxy.start()
@@ -1868,184 +1898,213 @@ class FloweryApp:
             return False
 
     def start_services(self, quiet: bool = False) -> bool:
-        """Запуск полного комплекса Flowery служб без блокировки потока."""
+        """Запуск полного комплекса Flowery служб с откатом при сбое прокси или самопроверки."""
         with self._cleanup_lock:
-            if self._is_active:
-                return True
-            self._is_active = True
+            if self._is_active or getattr(self, "_starting", False):
+                return self._is_active
+            self._starting = True
             self._cleaned_up = False
 
-        logger.info("[Main] Запуск служб Flowery...")
+        try:
+            logger.info("[Main] Запуск служб Flowery...")
 
-        if not quiet and not is_admin():
-            print("\033[93m[!] ВНИМАНИЕ: Скрипт запущен без прав Администратора!\033[0m")
-            print("    Для автоматической фиксации TTL и блокировки QUIC перезапустите start.bat от имени Администратора.\n")
+            if not quiet and not is_admin():
+                print("\033[93m[!] ВНИМАНИЕ: Скрипт запущен без прав Администратора!\033[0m")
+                print("    Для автоматической фиксации TTL и блокировки QUIC перезапустите start.bat от имени Администратора.\n")
 
-        # 0. Монитор гибернации/сна и монитор смены сети для динамических профилей
-        if is_admin() and self.dns_mgr.has_pending_restore():
-            if not self.dns_mgr.restore_dns():
-                self._is_active = False
-                raise RuntimeError("Не удалось восстановить DNS прошлого сеанса")
-        if sys.platform == "win32" and not self._timer_period_active:
-            if ctypes.windll.winmm.timeBeginPeriod(1) == 0:
-                self._timer_period_active = True
+            # 0. Восстановление DNS прошлого сеанса (если есть снимок)
+            if is_admin() and self.dns_mgr.has_pending_restore():
+                if not self.dns_mgr.restore_dns():
+                    logger.error("[Main] Не удалось восстановить DNS прошлого сеанса — запуск отложен, снимок сохранён")
+                    print("\033[91m[!] Не удалось восстановить DNS прошлого сеанса. Снимок сохранён для повторной попытки.\033[0m")
+                    print(f"    Файл снимка: {self.dns_mgr._get_backup_filepath()}")
+                    return False
+            if sys.platform == "win32" and not self._timer_period_active:
+                if ctypes.windll.winmm.timeBeginPeriod(1) == 0:
+                    self._timer_period_active = True
 
-        # 1. TTL Fix (применяем ДО авто-диагностики сети, чтобы статус в отчёте был актуален)
-        if self.config.fix_ttl:
-            if is_admin():
-                if self.ttl_mgr.apply_ttl() and not quiet:
-                    print(f"\033[92m[+] TTL зафиксирован на {self.config.default_ttl} (обход ограничений тетеринга)\033[0m")
-                    logger.info("[Main] TTLManager: зафиксирован TTL %s", self.config.default_ttl)
+            # 1. TTL Fix (применяем ДО авто-диагностики сети, чтобы статус в отчёте был актуален)
+            if self.config.fix_ttl:
+                if is_admin():
+                    if self.ttl_mgr.apply_ttl() and not quiet:
+                        print(f"\033[92m[+] TTL зафиксирован на {self.config.default_ttl} (обход ограничений тетеринга)\033[0m")
+                        logger.info("[Main] TTLManager: зафиксирован TTL %s", self.config.default_ttl)
+                    elif not quiet:
+                        print("\033[91m[!] Не удалось установить TTL в реестре.\033[0m")
+                        logger.warning("[Main] TTLManager: не удалось установить TTL в реестре")
                 elif not quiet:
-                    print("\033[91m[!] Не удалось установить TTL в реестре.\033[0m")
-                    logger.warning("[Main] TTLManager: не удалось установить TTL в реестре")
-            elif not quiet:
-                print("\033[90m[-] Пропуск TTL fix (требуются права админа)\033[0m")
-                logger.debug("[Main] TTLManager: пропуск TTL (нет прав админа)")
+                    print("\033[90m[-] Пропуск TTL fix (требуются права админа)\033[0m")
+                    logger.debug("[Main] TTLManager: пропуск TTL (нет прав админа)")
 
-        # 1.1. MSS / MTU Clamping Fix
-        if getattr(self.config, "clamp_mss", True):
-            if is_admin():
-                if self.mtu_mgr.apply_mtu() and not quiet:
-                    print(f"\033[92m[+] MTU Clamping ({self.mtu_mgr.target_mtu}) активирован на адаптерах (защита от потерь GTP/CGNAT)\033[0m")
-                    logger.info("[Main] MTUManager: MTU %s активирован", self.mtu_mgr.target_mtu)
-            elif not quiet:
-                print("\033[90m[-] Пропуск настройки MTU (требуются права админа)\033[0m")
+            # 1.1. MSS / MTU Clamping Fix
+            if getattr(self.config, "clamp_mss", True):
+                if is_admin():
+                    if self.mtu_mgr.apply_mtu() and not quiet:
+                        print(f"\033[92m[+] MTU Clamping ({self.mtu_mgr.target_mtu}) активирован на адаптерах (защита от потерь GTP/CGNAT)\033[0m")
+                        logger.info("[Main] MTUManager: MTU %s активирован", self.mtu_mgr.target_mtu)
+                elif not quiet:
+                    print("\033[90m[-] Пропуск настройки MTU (требуются права админа)\033[0m")
 
-        # 1.2. Авто-диагностика сети (Белый список vs Blacklist DPI vs Тетеринг)
-        if self.config.whitelist_auto_detect:
-            diag_results = self.detector.run_full_diagnosis()
-            if not quiet:
-                self.detector.print_report()
-            overrides = diag_results.get("profile_overrides", {})
-            if overrides:
-                self.config.apply_profile(overrides)
+            # 1.2. Авто-диагностика сети (Белый список vs Blacklist DPI vs Тетеринг)
+            if self.config.whitelist_auto_detect:
+                diag_results = self.detector.run_full_diagnosis()
+                if not quiet:
+                    self.detector.print_report()
+                overrides = diag_results.get("profile_overrides", {})
+                if overrides:
+                    self.config.apply_profile(overrides)
 
-        # 2. QUIC Block (Windows Firewall с резервом через winws2/WinDivert при сбое брандмауэра)
-        quic_mode = self._sync_quic_blocking(quiet=quiet, during_startup=True)
+            # 2. QUIC Block (Windows Firewall с резервом через winws2/WinDivert при сбое брандмауэра)
+            quic_mode = self._sync_quic_blocking(quiet=quiet, during_startup=True)
 
-        # 3. Безопасный DNS
-        if self.config.enable_custom_dns and is_admin():
-            if self.dns_mgr.set_secure_dns() and not quiet:
-                print(f"\033[92m[+] Установлены DNS: {self.config.dns_primary}, {self.config.dns_secondary}\033[0m")
-                logger.info("[Main] DNSManager: установлены DNS %s, %s", self.config.dns_primary, self.config.dns_secondary)
+            # 3. Безопасный DNS
+            if self.config.enable_custom_dns and is_admin():
+                if self.dns_mgr.set_secure_dns() and not quiet:
+                    print(f"\033[92m[+] Установлены DNS: {self.config.dns_primary}, {self.config.dns_secondary}\033[0m")
+                    logger.info("[Main] DNSManager: установлены DNS %s, %s", self.config.dns_primary, self.config.dns_secondary)
 
-        # 3.1. Проверка пользовательского DoH DNS резолвера при старте
-        if self.config.enable_custom_dns and hasattr(self.proxy_server, "dns_failover") and self.proxy_server.dns_failover:
-            self.proxy_server.dns_failover.check_primary_startup()
+            # 3.1. Проверка пользовательского DoH DNS резолвера при старте
+            if self.config.enable_custom_dns and hasattr(self.proxy_server, "dns_failover") and self.proxy_server.dns_failover:
+                self.proxy_server.dns_failover.check_primary_startup()
 
-        # 4. Discord Voice UDP Helper (winws2.exe с точечными --wf-raw-part фильтрами).
-        # ВАЖНО: запускается ДО прокси-сервера, чтобы winws2 успел загрузить WinDivert64.sys
-        # в ядро и появиться в списке процессов до первых клиентских подключений.
-        if self.config.discord_voice_udp:
-            self._ensure_winws2_hostlist()
-            self._ensure_packet_seeds(quiet=quiet)
-            if getattr(self, "auto_guardian", None) is not None and getattr(self.auto_guardian, "memory", None) is not None:
-                self.auto_guardian.memory.load()
-            if self.voice_helper.start():
-                logger.info("[Main] VoiceHelper запущен")
-                if quic_mode == "windivert_pending":
-                    if getattr(self.voice_helper, "managed_by_us", False) and getattr(
-                        self.voice_helper, "block_quic_windivert", False
-                    ):
-                        logger.info("[Main] QUIC (UDP 443) заблокирован через WinDivert (резерв вместо Firewall)")
-                        if not quiet:
-                            print(
-                                "\033[92m[+] Блокировка QUIC (UDP 443) активирована через WinDivert "
-                                "(резерв: брандмауэр Windows недоступен)\033[0m"
+            # 4. Discord Voice UDP Helper (winws2.exe с точечными --wf-raw-part фильтрами).
+            if self.config.discord_voice_udp:
+                self._ensure_winws2_hostlist()
+                self._ensure_packet_seeds(quiet=quiet)
+                if getattr(self, "auto_guardian", None) is not None and getattr(self.auto_guardian, "memory", None) is not None:
+                    self.auto_guardian.memory.load()
+                if self.voice_helper.start():
+                    logger.info("[Main] VoiceHelper запущен")
+                    if quic_mode == "windivert_pending":
+                        if getattr(self.voice_helper, "managed_by_us", False) and getattr(
+                            self.voice_helper, "block_quic_windivert", False
+                        ):
+                            logger.info("[Main] QUIC (UDP 443) заблокирован через WinDivert (резерв вместо Firewall)")
+                            if not quiet:
+                                print(
+                                    "\033[92m[+] Блокировка QUIC (UDP 443) активирована через WinDivert "
+                                    "(резерв: брандмауэр Windows недоступен)\033[0m"
+                                )
+                        else:
+                            logger.warning(
+                                "[Main] Обнаружен внешний winws/winws2 — резервная блокировка QUIC через WinDivert не применена"
                             )
-                    else:
-                        logger.warning(
-                            "[Main] Обнаружен внешний winws/winws2 — резервная блокировка QUIC через WinDivert не применена"
-                        )
-                        if not quiet:
-                            print(
-                                "\033[93m[!] QUIC (UDP 443) не заблокирован: Firewall недоступен, "
-                                "а winws2 запущен вне Flowery\033[0m"
-                            )
-                # Даём WinDivert64.sys полностью инициализироваться в ядре перед запуском прокси
-                import time
-                time.sleep(0.8)
-            else:
-                logger.warning(
-                    "[Main] VoiceHelper не запустился — переключение на user-space прокси без двойного ожидания"
-                )
-                if quic_mode == "windivert_pending":
-                    logger.warning("[Main] Резервная блокировка QUIC через WinDivert не активирована (winws2 не стартовал)")
-                if hasattr(self.voice_helper, "apply_profile"):
-                    self.voice_helper.apply_profile(mode="proxy", tcp_desync=False, block_quic_windivert=False)
+                            if not quiet:
+                                print(
+                                    "\033[93m[!] QUIC (UDP 443) не заблокирован: Firewall недоступен, "
+                                    "а winws2 запущен вне Flowery\033[0m"
+                                )
+                    import time
+                    time.sleep(0.8)
                 else:
-                    self.voice_helper.mode = "proxy"
-                    self.voice_helper.tcp_desync = False
-                    self.voice_helper.block_quic_windivert = False
+                    logger.warning(
+                        "[Main] VoiceHelper не запустился — переключение на user-space прокси без двойного ожидания"
+                    )
+                    if quic_mode == "windivert_pending":
+                        logger.warning("[Main] Резервная блокировка QUIC через WinDivert не активирована (winws2 не стартовал)")
+                    if hasattr(self.voice_helper, "apply_profile"):
+                        self.voice_helper.apply_profile(mode="proxy", tcp_desync=False, block_quic_windivert=False)
+                    else:
+                        self.voice_helper.mode = "proxy"
+                        self.voice_helper.tcp_desync = False
+                        self.voice_helper.block_quic_windivert = False
 
-        # 5. Запуск прокси сервера
-        self.proxy_server.start()
-        logger.info("[Main] DPIBypassProxy запущен на %s:%s", self.config.proxy_host, self.config.proxy_port)
-        if hasattr(self.proxy_server, "run_local_self_check"):
+            # 5. Запуск прокси сервера (при сбое/занятом порте — откат без включения системного прокси!)
             try:
-                sc_ok, sc_errors = self.proxy_server.run_local_self_check()
+                proxy_started = self.proxy_server.start()
+            except Exception as start_exc:
+                logger.error("[Main] Ошибка запуска локального прокси %s:%s: %s", self.config.proxy_host, self.config.proxy_port, start_exc)
+                if not quiet:
+                    print(f"\033[91m[!] Не удалось запустить локальный прокси на {self.config.proxy_host}:{self.config.proxy_port}: {start_exc}\033[0m")
+                self.cleanup(force=True)
+                return False
+
+            if proxy_started is False or not getattr(self.proxy_server, "is_running", True):
+                logger.error("[Main] Локальный прокси не перешёл в рабочее состояние (%s:%s)", self.config.proxy_host, self.config.proxy_port)
+                if not quiet:
+                    print(f"\033[91m[!] Локальный прокси не смог занять порт {self.config.proxy_host}:{self.config.proxy_port}.\033[0m")
+                self.cleanup(force=True)
+                return False
+
+            logger.info("[Main] DPIBypassProxy запущен на %s:%s", self.config.proxy_host, self.config.proxy_port)
+            if hasattr(self.proxy_server, "run_local_self_check"):
+                sc_ok = False
+                sc_errors: List[str] = []
+                try:
+                    sc_ok, sc_errors = self.proxy_server.run_local_self_check()
+                except Exception as sc_exc:
+                    sc_ok = False
+                    sc_errors = [str(sc_exc)]
                 if sc_ok:
                     logger.info("[SelfCheck] Локальный прокси прошёл проверку HTTP/SOCKS5")
                 else:
-                    logger.warning("[SelfCheck] Проблемы локального прокси: %s", "; ".join(sc_errors))
-            except Exception as sc_exc:
-                logger.warning("[SelfCheck] Ошибка локальной самопроверки: %s", sc_exc)
+                    msg = "; ".join(sc_errors) if sc_errors else "неизвестная ошибка самопроверки"
+                    logger.error("[SelfCheck] Самопроверка локального прокси провалена: %s", msg)
+                    if not quiet:
+                        print(f"\033[91m[!] Самопроверка локального прокси провалена: {msg}\033[0m")
+                        print("    Системный прокси Windows НЕ включён, выполнен откат.")
+                    self.cleanup(force=True)
+                    return False
 
-        # 5.1. Встроенный Telegram WebSocket-прокси (аналог Flowseal/tg-ws-proxy)
-        if getattr(self.config, "tg_ws_enabled", True) and getattr(self, "tg_ws_proxy", None) is not None:
-            if self.tg_ws_proxy.start():
-                if not quiet:
-                    print(f"\033[92m[+] Telegram WS Proxy активен: {self.tg_ws_proxy.host}:{self.tg_ws_proxy.port}\033[0m")
-                    print(f"    \033[90m-> Подключение в Telegram: {self.tg_ws_proxy.tg_link}\033[0m")
-            elif not quiet:
-                print(f"\033[93m[!] Telegram WS Proxy не смог занять порт {self.tg_ws_proxy.port}\033[0m")
+            # 5.1. Встроенный Telegram WebSocket-прокси (аналог Flowseal/tg-ws-proxy)
+            if getattr(self.config, "tg_ws_enabled", True) and getattr(self, "tg_ws_proxy", None) is not None:
+                if self.tg_ws_proxy.start():
+                    if not quiet:
+                        print(f"\033[92m[+] Telegram WS Proxy активен: {self.tg_ws_proxy.host}:{self.tg_ws_proxy.port}\033[0m")
+                        print(f"    \033[90m-> Подключение в Telegram: {self.tg_ws_proxy.tg_link}\033[0m")
+                elif not quiet:
+                    print(f"\033[93m[!] Telegram WS Proxy не смог занять порт {self.tg_ws_proxy.port}\033[0m")
 
-        # 6. Автоматическая привязка системного прокси
-        sys_proxy_ok = False
-        if self.config.auto_system_proxy:
-            sys_proxy_ok = bool(self.proxy_mgr.enable())
-            if sys_proxy_ok:
-                logger.info("[Main] SystemProxyManager: системный прокси включен на %s:%s", self.config.proxy_host, self.config.proxy_port)
-                if not quiet:
-                    print(f"\033[92m[+] Системный прокси Windows перенаправлен на {self.config.proxy_host}:{self.config.proxy_port}\033[0m")
-                    if self.config.proxy_discord:
-                        print("    \033[92m-> Discord: Flowery САМ обходит блокировку (автономный режим)\033[0m")
-                    else:
-                        print("    \033[94m-> Discord: Исключен из прокси (тандем с zapret)\033[0m")
-                    if self.config.proxy_youtube:
-                        print("    \033[92m-> YouTube: Flowery САМ обходит блокировку (автономный режим)\033[0m")
-                    else:
-                        print("    \033[94m-> YouTube: Исключен из прокси (тандем с zapret)\033[0m")
-                    print("    (Браузеры Chrome, Edge, Яндекс и программы работают автоматически без ручной настройки)")
-            elif not quiet:
-                print("\033[91m[!] Не удалось установить системный прокси Windows.\033[0m")
-                logger.warning("[Main] SystemProxyManager: не удалось включить системный прокси Windows")
+            # 6. Автоматическая привязка системного прокси
+            sys_proxy_ok = False
+            if self.config.auto_system_proxy:
+                sys_proxy_ok = bool(self.proxy_mgr.enable())
+                if sys_proxy_ok:
+                    logger.info("[Main] SystemProxyManager: системный прокси включен на %s:%s", self.config.proxy_host, self.config.proxy_port)
+                    if not quiet:
+                        print(f"\033[92m[+] Системный прокси Windows перенаправлен на {self.config.proxy_host}:{self.config.proxy_port}\033[0m")
+                        if self.config.proxy_discord:
+                            print("    \033[92m-> Discord: Flowery САМ обходит блокировку (автономный режим)\033[0m")
+                        else:
+                            print("    \033[94m-> Discord: Исключен из прокси (тандем с zapret)\033[0m")
+                        if self.config.proxy_youtube:
+                            print("    \033[92m-> YouTube: Flowery САМ обходит блокировку (автономный режим)\033[0m")
+                        else:
+                            print("    \033[94m-> YouTube: Исключен из прокси (тандем с zapret)\033[0m")
+                        print("    (Браузеры Chrome, Edge, Яндекс и программы работают автоматически без ручной настройки)")
+                elif not quiet:
+                    print("\033[91m[!] Не удалось установить системный прокси Windows.\033[0m")
+                    logger.warning("[Main] SystemProxyManager: не удалось включить системный прокси Windows")
 
-        # 6.1. Автоматическая политика прокси для Mozilla Firefox (distribution/policies.json)
-        if self.config.auto_system_proxy and getattr(self.config, "auto_configure_firefox", True):
-            ff_helper = getattr(self, "firefox_helper", None)
-            if ff_helper is not None and is_admin():
-                ff_mode = "system" if (sys.platform == "win32" or sys_proxy_ok) else "manual"
-                ff_res = ff_helper.enable(
-                    proxy_host=self.config.proxy_host,
-                    proxy_port=self.config.proxy_port,
-                    mode=ff_mode,
-                    disable_ech=bool(getattr(self.config, "firefox_disable_ech", False)),
-                )
-                if ff_res.get("applied") and not quiet:
-                    print(f"\033[92m[+] Firefox: политика прокси ({ff_mode}) активна — ручная настройка браузера не нужна\033[0m")
-                    if ff_res.get("changed") and ff_res.get("firefox_running"):
-                        print("    \033[93m[!] Firefox уже запущен: перезапустите браузер один раз для применения policies.json\033[0m")
-                elif ff_res.get("warnings") and not quiet:
-                    for w in ff_res["warnings"]:
-                        print(f"    \033[93m[!] Firefox: {w}\033[0m")
+            # 6.1. Автоматическая политика прокси для Mozilla Firefox (distribution/policies.json)
+            if self.config.auto_system_proxy and getattr(self.config, "auto_configure_firefox", True):
+                ff_helper = getattr(self, "firefox_helper", None)
+                if ff_helper is not None and is_admin():
+                    ff_mode = "system" if (sys.platform == "win32" or sys_proxy_ok) else "manual"
+                    ff_res = ff_helper.enable(
+                        proxy_host=self.config.proxy_host,
+                        proxy_port=self.config.proxy_port,
+                        mode=ff_mode,
+                        disable_ech=bool(getattr(self.config, "firefox_disable_ech", False)),
+                    )
+                    if ff_res.get("applied") and not quiet:
+                        print(f"\033[92m[+] Firefox: политика прокси ({ff_mode}) активна — ручная настройка браузера не нужна\033[0m")
+                        if ff_res.get("changed") and ff_res.get("firefox_running"):
+                            print("    \033[93m[!] Firefox уже запущен: перезапустите браузер один раз для применения policies.json\033[0m")
+                    elif ff_res.get("warnings") and not quiet:
+                        for w in ff_res["warnings"]:
+                            print(f"    \033[93m[!] Firefox: {w}\033[0m")
 
-        self.power_watchdog.start()
-        if getattr(self, "auto_guardian", None) is not None:
-            self.auto_guardian.start()
-        self.profile_mgr.start_network_monitor(self.config, on_switch_callback=self._on_profile_switched)
-        return True
+            self.power_watchdog.start()
+            if getattr(self, "auto_guardian", None) is not None:
+                self.auto_guardian.start()
+            self.profile_mgr.start_network_monitor(self.config, on_switch_callback=self._on_profile_switched)
+            with self._cleanup_lock:
+                self._is_active = True
+            return True
+        finally:
+            with self._cleanup_lock:
+                self._starting = False
 
     def stop_services(self) -> None:
         """Остановка служб Flowery и восстановление параметров системы."""
@@ -2054,7 +2113,9 @@ class FloweryApp:
     def run_all(self, background: bool = False) -> None:
         """Запуск полного комплекса Flowery с блокирующим ожиданием."""
         self.print_banner()
-        self.start_services(quiet=False)
+        if not self.start_services(quiet=False):
+            print("\033[91m[!] Flowery не смог запуститься. Проверьте лог и освободите порт.\033[0m")
+            sys.exit(1)
         self.tray_icon.start(hide_console=background)
 
         print("\n\033[1;92m" + "="*70 + "\033[0m")
@@ -2178,7 +2239,7 @@ def main():
 
     if args.clean:
         app.print_banner()
-        app.reset_system()
+        sys.exit(0 if app.reset_system() else 1)
     elif args.synthesize:
         app.print_banner()
         if not is_admin():

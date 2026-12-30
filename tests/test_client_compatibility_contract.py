@@ -155,10 +155,10 @@ class TestDPIBypassProxyClientContract(unittest.TestCase):
         self.echo = _EchoServer()
         cfg = Config(config_path="__nonexistent_contract__.ini")
         cfg._overrides.update({
-            "host": "127.0.0.1",
-            "port": 0,
-            "timeout": 3,
-            "auto_strategy": False,
+            ("proxy", "host"): "127.0.0.1",
+            ("proxy", "port"): 0,
+            ("proxy", "timeout"): 3,
+            ("strategy", "auto_strategy"): False,
         })
         self.proxy = DPIBypassProxy(cfg)
         self.proxy._connect_target = self._local_connect_target
