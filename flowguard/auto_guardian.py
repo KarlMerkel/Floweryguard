@@ -27,9 +27,9 @@ except ImportError:
 
 logger = get_logger("AutoGuardian")
 
-CANONICAL_SLOTS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
-NON_FAKE_PREFERRED_SLOTS: Tuple[int, ...] = (2, 3, 6, 4)
-FAKE_SLOTS = frozenset({1, 5, 7})
+CANONICAL_SLOTS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
+NON_FAKE_PREFERRED_SLOTS: Tuple[int, ...] = (3, 2, 6, 4)
+FAKE_SLOTS = frozenset({1, 5, 7, 8})
 FAILURE_KINDS = frozenset({"silent_drop", "post_handshake_stall", "server_error"})
 SUPPORTED_KINDS = frozenset({"progress"}) | FAILURE_KINDS
 
@@ -96,6 +96,7 @@ class AutoGuardian:
         window_sec: float = 120.0,
         failure_threshold: int = 2,
         subnet_cooldown_sec: float = 180.0,
+        unproven_retry_sec: float = 25.0,
         reseed_debounce_sec: float = 4.0,
         min_restart_interval_sec: float = 90.0,
         save_interval_sec: float = 15.0,
@@ -117,6 +118,7 @@ class AutoGuardian:
         self.window_sec = max(5.0, float(window_sec))
         self.failure_threshold = max(1, int(failure_threshold))
         self.subnet_cooldown_sec = max(0.0, float(subnet_cooldown_sec))
+        self.unproven_retry_sec = max(0.0, float(unproven_retry_sec))
         self.reseed_debounce_sec = max(0.05, float(reseed_debounce_sec))
         self.min_restart_interval_sec = max(0.0, float(min_restart_interval_sec))
         self.save_interval_sec = max(1.0, float(save_interval_sec))
@@ -133,6 +135,10 @@ class AutoGuardian:
         self._cooldowns: Dict[str, float] = {}
         # prefix -> set[slot], уже опробованных в текущей сессии
         self._tried_slots: Dict[str, set] = {}
+        # prefix, переключённые на новый слот, но ещё не подтвердившие ни одного progress
+        self._unproven_adapted: set = set()
+        # prefix -> mono_ts последнего переключения слота
+        self._adapted_at: Dict[str, float] = {}
         # история последних адаптаций для диагностики
         self._last_adapted: List[str] = []
         # отслеживание эффективности фейковых слотов для глобального FLOWERY_DEFAULT_STRATEGY
@@ -184,7 +190,7 @@ class AutoGuardian:
         tried = self._tried_slots.setdefault(prefix, set())
         tried.add(cur_slot)
 
-        preferred_order = (2, 3, 6, 4, 7, 5, 1)
+        preferred_order = (3, 2, 6, 4, 7, 8, 5, 1)
         if cur_slot in FAKE_SLOTS:
             for candidate in NON_FAKE_PREFERRED_SLOTS:
                 if candidate not in tried:
@@ -215,6 +221,8 @@ class AutoGuardian:
             old_pfx, _ = self._windows.popitem(last=False)
             self._cooldowns.pop(old_pfx, None)
             self._tried_slots.pop(old_pfx, None)
+            self._unproven_adapted.discard(old_pfx)
+            self._adapted_at.pop(old_pfx, None)
         return events
 
     def _recompute_default_strategy(self) -> Optional[int]:
@@ -251,20 +259,26 @@ class AutoGuardian:
         except Exception as exc:
             logger.debug("[AutoGuardian] Ошибка сохранения памяти/сидов: %s", exc)
 
-    def _can_reload_engine(self) -> bool:
+    def _engine_active(self) -> bool:
         pe = self.packet_engine
         if pe is None:
             return False
         if not getattr(pe, "is_v2", False):
             return False
-        if not getattr(pe, "managed_by_us", False):
-            return False
-        if not hasattr(pe, "reload_seeds"):
-            return False
         try:
             return bool(pe.is_running())
         except Exception:
             return False
+
+    def _can_reload_engine(self) -> bool:
+        if not self._engine_active():
+            return False
+        pe = self.packet_engine
+        if not getattr(pe, "managed_by_us", False):
+            return False
+        if not hasattr(pe, "reload_seeds"):
+            return False
+        return True
 
     def _schedule_soft_reseed(self) -> None:
         with self._lock:
@@ -372,6 +386,10 @@ class AutoGuardian:
         """Учитывает результат соединения; при деградации /24 подсети возвращает новый слот."""
         if kind not in SUPPORTED_KINDS:
             return None
+        # Если пакетный движок прикреплён, но сейчас не запущен (работает user-space fallback),
+        # не засоряем память слотов winws2/flowery-seeds.lua чужими отказами.
+        if self.packet_engine is not None and not self._engine_active():
+            return None
         if not self._is_host_scoped(host):
             return None
         prefix = ip_to_subnet_prefix(ip)
@@ -398,6 +416,8 @@ class AutoGuardian:
                 )
                 self._windows.pop(prefix, None)
                 self._cooldowns.pop(prefix, None)
+                self._unproven_adapted.discard(prefix)
+                self._adapted_at.pop(prefix, None)
                 # Не сбрасываем историю уже провалившихся слотов при единичном progress:
                 # иначе нестабильный слот приводит к зацикливанию 2 -> 3 -> 2 вместо перехода к 6/4/7.
                 self._tried_slots.setdefault(prefix, set()).add(cur_slot)
@@ -420,47 +440,59 @@ class AutoGuardian:
                 self._windows.move_to_end(prefix)
 
                 cooldown_until = self._cooldowns.get(prefix, 0.0)
-                if now_mono >= cooldown_until:
-                    fails = sum(1 for _, ev_kind in events if ev_kind in FAILURE_KINDS)
-                    progress_cnt = sum(1 for _, ev_kind in events if ev_kind == "progress")
-                    if fails >= self.failure_threshold and progress_cnt * 2 < fails:
-                        next_slot = self._next_slot(prefix, cur_slot)
-                        self.memory.record(
-                            self.network_fp,
-                            prefix,
-                            cur_slot,
-                            ok=False,
-                            stall_16k=(kind == "post_handshake_stall"),
-                            score=-5.0 if kind == "post_handshake_stall" else 0.0,
-                            now=wall_now,
-                        )
-                        self.memory.promote_slot(self.network_fp, prefix, next_slot, now=wall_now)
-                        if cur_slot in FAKE_SLOTS and next_slot not in FAKE_SLOTS:
-                            self._fake_failed_subnets.add(prefix)
-                            self._fake_confirmed_subnets.discard(prefix)
-                        if next_slot in NON_FAKE_PREFERRED_SLOTS:
-                            self._adapted_non_fake_slots[prefix] = next_slot
-                        self._recompute_default_strategy()
-                        self._cooldowns[prefix] = now_mono + self.subnet_cooldown_sec
-                        self._windows.pop(prefix, None)
-                        self.adaptations_count += 1
-                        self._last_adapted.append(f"{prefix}: {cur_slot}->{next_slot}")
-                        if len(self._last_adapted) > 10:
-                            del self._last_adapted[:-10]
-                        self._dirty_memory = False
-                        self._last_save_mono = now_mono
-                        need_save = True
-                        need_reseed = True
-                        new_slot = next_slot
-                        logger.info(
-                            "[AutoGuardian] Подсеть %s деградировала (%d сбоев/%d прогрессов): "
-                            "слот %d -> %d; flowery-seeds.lua обновлён",
-                            prefix,
-                            fails,
-                            progress_cnt,
-                            cur_slot,
-                            next_slot,
-                        )
+                fails = sum(1 for _, ev_kind in events if ev_kind in FAILURE_KINDS)
+                progress_cnt = sum(1 for _, ev_kind in events if ev_kind == "progress")
+                in_cooldown = now_mono < cooldown_until
+                # Для нового, ещё не подтверждённого ни одним progress слота не держим
+                # пользователя в 3-минутном кулдауне при серии жёстких отказов.
+                unproven_bypass = (
+                    in_cooldown
+                    and prefix in self._unproven_adapted
+                    and progress_cnt == 0
+                    and fails >= max(self.failure_threshold, 3)
+                    and (now_mono - self._adapted_at.get(prefix, -1e18))
+                    >= min(self.subnet_cooldown_sec, self.unproven_retry_sec)
+                )
+                if (not in_cooldown or unproven_bypass) and fails >= self.failure_threshold and progress_cnt * 2 < fails:
+                    next_slot = self._next_slot(prefix, cur_slot)
+                    self.memory.record(
+                        self.network_fp,
+                        prefix,
+                        cur_slot,
+                        ok=False,
+                        stall_16k=(kind == "post_handshake_stall"),
+                        score=-5.0 if kind == "post_handshake_stall" else 0.0,
+                        now=wall_now,
+                    )
+                    self.memory.promote_slot(self.network_fp, prefix, next_slot, now=wall_now)
+                    if cur_slot in FAKE_SLOTS and next_slot not in FAKE_SLOTS:
+                        self._fake_failed_subnets.add(prefix)
+                        self._fake_confirmed_subnets.discard(prefix)
+                    if next_slot in NON_FAKE_PREFERRED_SLOTS:
+                        self._adapted_non_fake_slots[prefix] = next_slot
+                    self._recompute_default_strategy()
+                    self._cooldowns[prefix] = now_mono + self.subnet_cooldown_sec
+                    self._unproven_adapted.add(prefix)
+                    self._adapted_at[prefix] = now_mono
+                    self._windows.pop(prefix, None)
+                    self.adaptations_count += 1
+                    self._last_adapted.append(f"{prefix}: {cur_slot}->{next_slot}")
+                    if len(self._last_adapted) > 10:
+                        del self._last_adapted[:-10]
+                    self._dirty_memory = False
+                    self._last_save_mono = now_mono
+                    need_save = True
+                    need_reseed = True
+                    new_slot = next_slot
+                    logger.info(
+                        "[AutoGuardian] Подсеть %s деградировала (%d сбоев/%d прогрессов): "
+                        "слот %d -> %d; flowery-seeds.lua обновлён",
+                        prefix,
+                        fails,
+                        progress_cnt,
+                        cur_slot,
+                        next_slot,
+                    )
 
         if need_save:
             self._persist_memory_and_seeds()
@@ -475,6 +507,8 @@ class AutoGuardian:
             self._windows.clear()
             self._cooldowns.clear()
             self._tried_slots.clear()
+            self._unproven_adapted.clear()
+            self._adapted_at.clear()
             self._fake_failed_subnets.clear()
             self._fake_confirmed_subnets.clear()
             self._adapted_non_fake_slots.clear()

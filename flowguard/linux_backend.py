@@ -426,6 +426,7 @@ def build_nfqws2_args(
             f"--lua-desync=hostfakesplit:{':'.join(host_opts)}",
             "--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=flowery_tls:strategy=6",
             f"--lua-desync=hostfakesplit:midhost=midsld:repeats={host_rep}:tcp_ts:strategy=7",
+            f"--lua-desync=fakedsplit:pos=midsld:{':'.join(fool) if fool else 'tcp_md5'}:strategy=8",
             "--payload=http_req",
             f"--lua-desync=hostfakesplit:{':'.join(http_host_opts)}",
             "--lua-desync=multisplit:pos=host+1:strategy=2",

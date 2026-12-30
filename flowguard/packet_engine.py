@@ -842,6 +842,8 @@ class PacketEngine:
             ovl681_opts = ["pos=1,midsld", "seqovl=681", "seqovl_pattern=flowery_tls", "strategy=6"]
             # Слот с RFC 1323 timestamp fooling (покрывает узлы, где tcp_md5/ip_autottl блокируются или не срабатывают).
             hostfake_ts_opts = ["midhost=midsld", f"repeats={hostfake_repeats}", "tcp_ts", "strategy=7"]
+            # Ортогональный слот fakedsplit (без внешнего fake TLS blob — разделение через фейковую копию сегмента).
+            fakedsplit_opts = ["pos=midsld"] + (tcp_fool if tcp_fool else ["tcp_md5"]) + ["strategy=8"]
             http_hostfake_opts = ["midhost=midsld", f"repeats={hostfake_repeats}"] + tcp_fool + ["strategy=1"]
             orch_name = "flowery_circular" if use_memory_orch else "circular"
             tcp_profile_args: List[str] = [
@@ -873,6 +875,7 @@ class PacketEngine:
                 f"--lua-desync=hostfakesplit:{':'.join(hostfake_opts)}",
                 f"--lua-desync=multisplit:{':'.join(ovl681_opts)}",
                 f"--lua-desync=hostfakesplit:{':'.join(hostfake_ts_opts)}",
+                f"--lua-desync=fakedsplit:{':'.join(fakedsplit_opts)}",
                 "--payload=http_req",
                 f"--lua-desync=hostfakesplit:{':'.join(http_hostfake_opts)}",
                 "--lua-desync=multisplit:pos=host+1:strategy=2",

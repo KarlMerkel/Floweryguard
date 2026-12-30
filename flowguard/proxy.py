@@ -2721,7 +2721,8 @@ class DPIBypassProxy:
             is_youtube=is_google_or_youtube_host(host), is_discord=is_discord_host(host),
             is_whitelisted=whitelisted, is_tspu=False)
         alternative = self.strategy_engine.allowed_strategy(alternative)
-        logger.info('[Передача] %s:%s: после зависания %s пробуем %s', host, port, selected, alternative)
+        if alternative != selected:
+            logger.info('[Передача] %s:%s: после зависания %s пробуем %s', host, port, selected, alternative)
         return alternative
 
     def _send_tls_client_hello_with_bypass(
@@ -2846,11 +2847,15 @@ class DPIBypassProxy:
                 return False
 
         tried = set()
+        direct_tries: Dict[str, int] = {}
         fixed = self._fixed_strategy(host)
         try:
             winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
         except Exception:
             winws_tcp_active = False
+        # При активном winws2 даём до 3 попыток direct на IP, чтобы flowery_circular (fails=2)
+        # успел переключить слот наживую без двойного user-space десинка.
+        max_winws_direct_tries = 3 if (winws_tcp_active and fixed is None) else 1
         ipv6 = getattr(getattr(self, 'config', None), 'ipv6_mode', 'disabled') != 'disabled'
         candidates = list(dict.fromkeys(ip for ip in candidates if ip and (ipv6 or ':' not in ip)))
         next_recovery = 0.0
@@ -2868,9 +2873,10 @@ class DPIBypassProxy:
                 if recovered and recovered not in tried:
                     chosen = recovered
             for ip in (() if chosen else self.route_health.rank(network, host, port, candidates)):
-                if winws_tcp_active and fixed is None and (ip, "direct") not in tried:
-                    selected = "direct"
-                elif fixed is not None:
+                if winws_tcp_active and fixed is None and direct_tries.get(ip, 0) < max_winws_direct_tries:
+                    chosen = ip, "direct"
+                    break
+                if fixed is not None:
                     excluded = {method for address, method in tried if address == ip}
                     selected = self._strategy_after_stall(host, port, ip, fixed, excluded)
                     selected = self.strategy_engine.allowed_strategy(selected)
@@ -2893,7 +2899,8 @@ class DPIBypassProxy:
             if chosen is None:
                 break
             ip, strategy = chosen
-            tried.add(chosen)
+            if not (winws_tcp_active and fixed is None and strategy == "direct"):
+                tried.add(chosen)
             self.route_health.note_attempt(network, host, port, ip)
             sock = self._try_direct_connect(ip, port, timeout=min(0.5, deadline - time.monotonic()))
             if sock is None:
@@ -2928,6 +2935,8 @@ class DPIBypassProxy:
                 if active():
                     self._record_route_failure(host, port, ip, network)
                     self.route_health.record_strategy(network, host, port, ip, strategy, 'suspect')
+                    if winws_tcp_active and fixed is None and strategy == "direct" and reason == "silent_drop":
+                        self._notify_guardian(host, ip, port, "silent_drop")
                     evidence = getattr(self, 'route_evidence', None)
                     if evidence is not None and host and ip and strategy:
                         now = time.monotonic()
@@ -2940,6 +2949,8 @@ class DPIBypassProxy:
                 if active():
                     self._record_route_failure(host, port, ip, network)
                     self.route_health.record_strategy(network, host, port, ip, strategy, 'suspect')
+                    if winws_tcp_active and fixed is None and strategy == "direct" and reason == "silent_drop":
+                        self._notify_guardian(host, ip, port, "silent_drop")
                     evidence = getattr(self, 'route_evidence', None)
                     if evidence is not None and host and ip and strategy:
                         now = time.monotonic()
@@ -2948,6 +2959,14 @@ class DPIBypassProxy:
                             uuid.uuid4().hex, 'client', 'server_error', min(started, now), now
                         ))
             finally:
+                if winws_tcp_active and fixed is None and strategy == "direct" and not keep:
+                    if reason == "silent_drop":
+                        direct_tries[ip] = direct_tries.get(ip, 0) + 1
+                        if direct_tries[ip] >= max_winws_direct_tries:
+                            tried.add((ip, "direct"))
+                    else:
+                        direct_tries[ip] = max_winws_direct_tries
+                        tried.add((ip, "direct"))
                 logger.debug('[TLS-ожидание] %s:%s ip=%s техника=%s попытка=%s '
                              'прошло=%.3fс результат=%s', host, port, ip, strategy,
                              attempt + 1, time.monotonic() - started, 'ответ' if keep else reason)
@@ -3175,10 +3194,13 @@ class DPIBypassProxy:
             winws_tcp_active = bool(is_winws_tcp_filtering_active(strict=True))
         except Exception:
             winws_tcp_active = False
+        if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop" and current_ip:
+            # Уведомляем AutoGuardian о silent_drop независимо от ротации IP:
+            # иначе многоадресные CDN (Cloudflare, Google и др.) никогда не накапливают сбои.
+            self._notify_guardian(effective_host, current_ip, target_port, "silent_drop")
         if winws_tcp_active and fixed_strategy is None and status1 == "silent_drop" and not is_rotated_ip:
             if current_ip:
                 self._record_route_failure(effective_host, target_port, current_ip, network)
-                self._notify_guardian(effective_host, current_ip, target_port, "silent_drop")
             if initial_ip_status == "suspect":
                 logger.info(
                     f"[+] Fast-Fallback: {effective_host} -> пропуск повторного 'direct' "
@@ -3221,9 +3243,10 @@ class DPIBypassProxy:
         status3, resp3, _ = probe(new_sock, new_ip, strat3, base_rtt_new, 3)
         if status3 == "success":
             return new_sock, strat3, effective_host, resp3
-        if status3 == "silent_drop" and winws_tcp_active and fixed_strategy is None and not is_rotated_ip and new_ip:
-            self._record_route_failure(effective_host, target_port, new_ip, network)
+        if status3 == "silent_drop" and winws_tcp_active and fixed_strategy is None and new_ip:
             self._notify_guardian(effective_host, new_ip, target_port, "silent_drop")
+            if not is_rotated_ip:
+                self._record_route_failure(effective_host, target_port, new_ip, network)
         _safe_close_socket(new_sock)
         return finish_selection(strat3)
     def _obfuscate_http_request(self, raw_req: bytes, host: Optional[str] = None) -> bytes:
